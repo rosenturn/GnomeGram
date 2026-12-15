@@ -1,0 +1,161 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::tg::TgCommand;
+
+#[derive(Clone, Copy, PartialEq)]
+enum AuthStep {
+    Phone,
+    Code,
+    Password,
+}
+
+pub struct AuthView {
+    pub widget: adw::ToolbarView,
+    step: Rc<RefCell<AuthStep>>,
+    auth_entry: adw::EntryRow,
+    password_entry: adw::PasswordEntryRow,
+    auth_group: adw::PreferencesGroup,
+    auth_btn: gtk::Button,
+}
+
+impl AuthView {
+    pub fn new(cmd_tx: UnboundedSender<TgCommand>, on_open_proxy: Rc<dyn Fn()>) -> Self {
+        let step = Rc::new(RefCell::new(AuthStep::Phone));
+
+        let settings_btn = gtk::Button::builder()
+            .icon_name("emblem-system-symbolic")
+            .tooltip_text("Настройки прокси (SOCKS5)")
+            .build();
+        settings_btn.connect_clicked(move |_| on_open_proxy());
+
+        let header = adw::HeaderBar::new();
+        header.pack_end(&settings_btn);
+
+        let auth_entry = adw::EntryRow::builder()
+            .title("Номер телефона (+7...)")
+            .build();
+
+        let password_entry = adw::PasswordEntryRow::builder()
+            .title("Пароль 2FA")
+            .visible(false)
+            .build();
+
+        let auth_group = adw::PreferencesGroup::builder()
+            .title("Вход в Telegram")
+            .description("Введите номер телефона для получения кода")
+            .build();
+        auth_group.add(&auth_entry);
+        auth_group.add(&password_entry);
+
+        let auth_btn = gtk::Button::builder()
+            .label("Продолжить")
+            .css_classes(["suggested-action", "pill"])
+            .halign(gtk::Align::Center)
+            .margin_top(16)
+            .build();
+
+        let auth_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .valign(gtk::Align::Center)
+            .spacing(12)
+            .margin_start(24)
+            .margin_end(24)
+            .build();
+        auth_box.append(&auth_group);
+        auth_box.append(&auth_btn);
+
+        let auth_clamp = adw::Clamp::builder()
+            .maximum_size(420)
+            .child(&auth_box)
+            .build();
+
+        let widget = adw::ToolbarView::new();
+        widget.add_top_bar(&header);
+        widget.set_content(Some(&auth_clamp));
+
+        {
+            let auth_entry = auth_entry.clone();
+            let password_entry = password_entry.clone();
+            let step = Rc::clone(&step);
+            auth_btn.connect_clicked(move |btn| {
+                let current_step = *step.borrow();
+                let val = match current_step {
+                    AuthStep::Password => password_entry.text().trim().to_string(),
+                    _ => auth_entry.text().trim().to_string(),
+                };
+                if val.is_empty() {
+                    return;
+                }
+                btn.set_sensitive(false);
+                match current_step {
+                    AuthStep::Phone => {
+                        let _ = cmd_tx.send(TgCommand::RequestCode { phone: val });
+                    }
+                    AuthStep::Code => {
+                        let _ = cmd_tx.send(TgCommand::SubmitCode { code: val });
+                    }
+                    AuthStep::Password => {
+                        password_entry.set_text(""); // <-- вставить сюда
+                        let _ = cmd_tx.send(TgCommand::SubmitPassword { password: val });
+                    }
+                }
+            });
+        }
+
+        Self {
+            widget,
+            step,
+            auth_entry,
+            password_entry,
+            auth_group,
+            auth_btn,
+        }
+    }
+
+    pub fn set_phone_step(&self) {
+        *self.step.borrow_mut() = AuthStep::Phone;
+        self.auth_entry.set_visible(true);
+        self.password_entry.set_visible(false);
+        self.auth_entry.set_title("Номер телефона (+7...)");
+        self.auth_group
+            .set_description(Some("Введите номер телефона для входа"));
+        self.auth_btn.set_sensitive(true);
+    }
+
+    pub fn set_code_step(&self) {
+        *self.step.borrow_mut() = AuthStep::Code;
+        self.auth_entry.set_visible(true);
+        self.password_entry.set_visible(false);
+        self.auth_entry.set_text("");
+        self.auth_entry.set_title("Код из Telegram");
+        self.auth_group
+            .set_description(Some("Введите полученный код подтверждения"));
+        self.auth_btn.set_sensitive(true);
+        self.auth_entry.grab_focus();
+    }
+
+    pub fn set_password_step(&self, hint: &str) {
+        *self.step.borrow_mut() = AuthStep::Password;
+        self.auth_entry.set_visible(false);
+        self.password_entry.set_visible(true);
+        self.password_entry.set_text("");
+        self.auth_group
+            .set_description(Some(&format!("Подсказка: {hint}")));
+        self.auth_btn.set_sensitive(true);
+        self.password_entry.grab_focus();
+    }
+
+    pub fn reset_after_login(&self) {
+        self.auth_entry.set_text("");
+        self.password_entry.set_text("");
+        self.auth_btn.set_sensitive(true);
+    }
+
+    pub fn set_sensitive(&self, sensitive: bool) {
+        self.auth_btn.set_sensitive(sensitive);
+    }
+}
