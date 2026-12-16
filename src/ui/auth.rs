@@ -28,7 +28,7 @@ impl AuthView {
 
         let settings_btn = gtk::Button::builder()
             .icon_name("emblem-system-symbolic")
-            .tooltip_text("Настройки прокси (SOCKS5)")
+            .tooltip_text("Настройки подключения")
             .build();
         settings_btn.connect_clicked(move |_| on_open_proxy());
 
@@ -36,26 +36,26 @@ impl AuthView {
         header.pack_end(&settings_btn);
 
         let auth_entry = adw::EntryRow::builder()
-            .title("Номер телефона (+7...)")
+            .title("Номер телефона")
+            .input_purpose(gtk::InputPurpose::Phone)
             .build();
 
         let password_entry = adw::PasswordEntryRow::builder()
-            .title("Пароль 2FA")
+            .title("Пароль двухэтапной проверки")
             .visible(false)
             .build();
 
         let auth_group = adw::PreferencesGroup::builder()
             .title("Вход в Telegram")
-            .description("Введите номер телефона для получения кода")
+            .description("Укажите код страны, например +7")
             .build();
         auth_group.add(&auth_entry);
         auth_group.add(&password_entry);
 
         let auth_btn = gtk::Button::builder()
-            .label("Продолжить")
+            .label("Получить код")
             .css_classes(["suggested-action", "pill"])
             .halign(gtk::Align::Center)
-            .margin_top(16)
             .build();
 
         for entry in [&auth_entry, password_entry.upcast_ref::<adw::EntryRow>()] {
@@ -70,7 +70,9 @@ impl AuthView {
         let auth_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .valign(gtk::Align::Center)
-            .spacing(12)
+            .spacing(24)
+            .margin_top(24)
+            .margin_bottom(24)
             .margin_start(24)
             .margin_end(24)
             .build();
@@ -84,7 +86,11 @@ impl AuthView {
 
         let widget = adw::ToolbarView::new();
         widget.add_top_bar(&header);
-        widget.set_content(Some(&auth_clamp));
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&auth_clamp)
+            .build();
+        widget.set_content(Some(&scroll));
 
         {
             let auth_entry = auth_entry.clone();
@@ -129,9 +135,11 @@ impl AuthView {
         *self.step.borrow_mut() = AuthStep::Phone;
         self.auth_entry.set_visible(true);
         self.password_entry.set_visible(false);
-        self.auth_entry.set_title("Номер телефона (+7...)");
+        self.auth_btn.set_label("Получить код");
+        self.auth_entry.set_title("Номер телефона");
+        self.auth_entry.set_input_purpose(gtk::InputPurpose::Phone);
         self.auth_group
-            .set_description(Some("Введите номер телефона для входа"));
+            .set_description(Some("Укажите код страны, например +7"));
         self.auth_btn.set_sensitive(true);
     }
 
@@ -140,7 +148,9 @@ impl AuthView {
         self.auth_entry.set_visible(true);
         self.password_entry.set_visible(false);
         self.auth_entry.set_text("");
+        self.auth_btn.set_label("Подтвердить код");
         self.auth_entry.set_title("Код из Telegram");
+        self.auth_entry.set_input_purpose(gtk::InputPurpose::Digits);
         self.auth_group
             .set_description(Some("Введите полученный код подтверждения"));
         self.auth_btn.set_sensitive(true);
@@ -152,8 +162,13 @@ impl AuthView {
         self.auth_entry.set_visible(false);
         self.password_entry.set_visible(true);
         self.password_entry.set_text("");
-        self.auth_group
-            .set_description(Some(&format!("Подсказка: {hint}")));
+        self.auth_btn.set_label("Войти");
+        let description = if hint.trim().is_empty() {
+            "Введите пароль двухэтапной проверки Telegram".to_string()
+        } else {
+            format!("Подсказка: {hint}")
+        };
+        self.auth_group.set_description(Some(&description));
         self.auth_btn.set_sensitive(true);
         self.password_entry.grab_focus();
     }

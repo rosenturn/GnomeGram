@@ -21,20 +21,17 @@ use crate::tg::{
     ReaderInfo, TgCommand, local_day_key, now_hhmm, now_unix_secs,
 };
 
-const MAX_BUBBLE_CHARS: i32 = 52;
-const MAX_BUBBLE_WIDTH_PX: i32 = 460;
 const MAX_SIDEBAR_PROFILE_WIDTH: i32 = 360;
-const WIDE_WINDOW_BREAKPOINT_PX: i32 = 1120;
 const MESSAGE_AVATAR_SIZE: i32 = 36;
 const AVATAR_GROUP_GAP_SECS: i64 = 180;
 
 struct MsgWidgetEntry {
     check_btn: gtk::CheckButton,
-    sending_icon: Option<gtk::Image>,
+    receipt: Option<(gtk::Label, gtk::Label)>,
+    sending_icon: Option<adw::Spinner>,
     failed_icon: Option<gtk::Image>,
     readers_btn: Option<gtk::Button>,
     readers_box: Option<gtk::Box>,
-    readers_list: Rc<RefCell<Vec<ReaderInfo>>>,
     outgoing: bool,
 }
 
@@ -42,10 +39,8 @@ fn populate_readers_strip(
     readers_box: &gtk::Box,
     readers_btn: &gtk::Button,
     readers: &[ReaderInfo],
-    readers_list_state: &Rc<RefCell<Vec<ReaderInfo>>>,
     texture_cache: &TextureCache,
 ) {
-    *readers_list_state.borrow_mut() = readers.to_vec();
     while let Some(child) = readers_box.first_child() {
         readers_box.remove(&child);
     }
@@ -55,9 +50,11 @@ fn populate_readers_strip(
         return;
     }
 
-    for r in readers.iter().take(4) {
+    for (index, r) in readers.iter().take(4).enumerate() {
         let av = adw::Avatar::builder()
-            .size(18)
+            .size(16)
+            .css_classes(["receipt-avatar"])
+            .margin_start(if index == 0 { 0 } else { -4 })
             .text(&r.name)
             .show_initials(true)
             .build();
@@ -71,6 +68,7 @@ fn populate_readers_strip(
 
     if readers.len() > 4 {
         let plus_lbl = gtk::Label::builder()
+            .margin_start(5)
             .label(&format!("+{}", readers.len() - 4))
             .css_classes(["caption", "dim-label"])
             .valign(gtk::Align::Center)
@@ -117,9 +115,8 @@ fn apply_message_status_ui(
 
     if let (Some(btn), Some(box_w)) = (&entry.readers_btn, &entry.readers_box) {
         if !readers.is_empty() {
-            populate_readers_strip(box_w, btn, readers, &entry.readers_list, texture_cache);
+            populate_readers_strip(box_w, btn, readers, texture_cache);
         } else {
-            *entry.readers_list.borrow_mut() = Vec::new();
             btn.set_visible(false);
         }
     }
@@ -164,7 +161,7 @@ fn build_dialog_row_widget(
         .halign(gtk::Align::Start)
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
-        .max_width_chars(24)
+        .single_line_mode(true)
         .css_classes(["heading"])
         .build();
 
@@ -186,7 +183,7 @@ fn build_dialog_row_widget(
         .halign(gtk::Align::Start)
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
-        .max_width_chars(28)
+        .single_line_mode(true)
         .lines(1)
         .css_classes(["dim-label", "caption"])
         .build();
@@ -200,13 +197,16 @@ fn build_dialog_row_widget(
         .visible(d.unread_count > 0)
         .build();
 
+    if d.is_muted {
+        badge.add_css_class("muted");
+    }
     let hbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(10)
-        .margin_end(10)
+        .spacing(12)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(8)
+        .margin_end(8)
         .hexpand(true)
         .build();
     hbox.append(&avatar);
@@ -218,7 +218,6 @@ fn build_dialog_row_widget(
 
     let row = gtk::ListBoxRow::builder()
         .activatable(true)
-        .height_request(68)
         .child(&hbox)
         .build();
 
@@ -248,53 +247,6 @@ fn avatar_at(messages: &[MessageInfo], index: usize, unread_index: Option<usize>
         || messages
             .get(index + 1)
             .is_none_or(|next| !continues_sender_run(&messages[index], next))
-}
-
-fn avatar_top(run_height: i32, viewport_bottom: i32) -> i32 {
-    (viewport_bottom - MESSAGE_AVATAR_SIZE).clamp(0, (run_height - MESSAGE_AVATAR_SIZE).max(0))
-}
-
-// The column belongs to the whole run. Moving only the overlay keeps the
-// message widths and the scroll adjustment unchanged while scrolling.
-fn avatar_column(
-    avatar: &impl IsA<gtk::Widget>,
-    container: &gtk::Box,
-    adjustment: &gtk::Adjustment,
-) -> gtk::Overlay {
-    let column = gtk::Overlay::builder()
-        .width_request(MESSAGE_AVATAR_SIZE)
-        .height_request(MESSAGE_AVATAR_SIZE)
-        .build();
-    column.add_overlay(avatar);
-    let parent = container.downgrade();
-    let scroll = adjustment.downgrade();
-    column.connect_get_child_position(move |column, _| {
-        let adjustment = scroll.upgrade()?;
-        let bounds = column.compute_bounds(&parent.upgrade()?)?;
-        let bottom =
-            (adjustment.value() + adjustment.page_size() - f64::from(bounds.y())).floor() as i32;
-        let y = avatar_top(column.height(), bottom);
-        Some(gtk::gdk::Rectangle::new(
-            0,
-            y,
-            MESSAGE_AVATAR_SIZE,
-            MESSAGE_AVATAR_SIZE,
-        ))
-    });
-    for signal in ["value-changed", "changed"] {
-        adjustment.connect_closure(
-            signal,
-            false,
-            glib::closure_local!(
-                #[watch]
-                column,
-                move |_: gtk::Adjustment| {
-                    column.queue_allocate();
-                }
-            ),
-        );
-    }
-    column
 }
 
 pub struct ChatView {
@@ -360,8 +312,7 @@ pub struct ChatView {
     avatars_map: Rc<RefCell<HashMap<i64, adw::Avatar>>>,
     msg_avatars_map: Rc<RefCell<HashMap<i64, Vec<adw::Avatar>>>>,
     msg_widgets: Rc<RefCell<HashMap<i32, MsgWidgetEntry>>>,
-    msg_order: Rc<RefCell<Vec<(i32, bool, MessageStatus, Vec<ReaderInfo>)>>>,
-    peer_readers_state: Rc<RefCell<HashMap<i64, Vec<ReaderInfo>>>>,
+
     current_messages_cache: Rc<RefCell<Vec<MessageInfo>>>,
     current_is_group: Rc<RefCell<bool>>,
     current_unread_after_id: Rc<RefCell<Option<i32>>>,
@@ -405,10 +356,7 @@ impl ChatView {
             Rc::new(RefCell::new(HashMap::new()));
         let msg_widgets: Rc<RefCell<HashMap<i32, MsgWidgetEntry>>> =
             Rc::new(RefCell::new(HashMap::new()));
-        let msg_order: Rc<RefCell<Vec<(i32, bool, MessageStatus, Vec<ReaderInfo>)>>> =
-            Rc::new(RefCell::new(Vec::new()));
-        let peer_readers_state: Rc<RefCell<HashMap<i64, Vec<ReaderInfo>>>> =
-            Rc::new(RefCell::new(HashMap::new()));
+
         let my_profile_state: Rc<RefCell<Option<ProfileInfo>>> = Rc::new(RefCell::new(None));
         let current_messages_cache: Rc<RefCell<Vec<MessageInfo>>> =
             Rc::new(RefCell::new(Vec::new()));
@@ -421,53 +369,60 @@ impl ChatView {
             .show_initials(true)
             .build();
 
-        let avatar_popover = gtk::Popover::new();
-        let avatar_menu_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(6)
-            .margin_end(6)
-            .build();
-
-        let my_prof_btn = gtk::Button::builder()
-            .label("Мой профиль")
-            .css_classes(["flat"])
-            .build();
-        {
-            let pop = avatar_popover.clone();
-            let cb = Rc::clone(&on_open_my_profile);
-            my_prof_btn.connect_clicked(move |_| {
-                pop.popdown();
-                cb();
-            });
-        }
-
-        let settings_menu_btn = gtk::Button::builder()
-            .label("Настройки")
-            .css_classes(["flat"])
-            .build();
-        {
-            let pop = avatar_popover.clone();
-            let cb = Rc::clone(&on_open_settings);
-            settings_menu_btn.connect_clicked(move |_| {
-                pop.popdown();
-                cb();
-            });
-        }
-
-        avatar_menu_box.append(&my_prof_btn);
-        avatar_menu_box.append(&settings_menu_btn);
-        avatar_popover.set_child(Some(&avatar_menu_box));
-
-        let my_profile_btn = gtk::MenuButton::builder()
+        let my_profile_btn = gtk::Button::builder()
             .child(&my_avatar)
-            .popover(&avatar_popover)
-            .has_frame(false)
             .css_classes(["flat", "circular"])
-            .tooltip_text("Профиль и настройки")
+            .tooltip_text("Мой профиль")
             .build();
+        my_profile_btn.connect_clicked(move |_| on_open_my_profile());
+
+        let menu = gtk::gio::Menu::new();
+        menu.append(Some("_Настройки"), Some("win.preferences"));
+        menu.append(Some("_Комбинации клавиш"), Some("win.shortcuts"));
+        menu.append(Some("_О приложении Gnomegram"), Some("win.about"));
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Главное меню")
+            .primary(true)
+            .menu_model(&menu)
+            .build();
+        let preferences = gtk::gio::SimpleAction::new("preferences", None);
+        let settings_cb = on_open_settings.clone();
+        preferences.connect_activate(move |_, _| settings_cb());
+        window.add_action(&preferences);
+        let shortcuts = gtk::gio::SimpleAction::new("shortcuts", None);
+        let parent = window.downgrade();
+        shortcuts.connect_activate(move |_, _| {
+            if let Some(window) = parent.upgrade() {
+                let dialog = adw::ShortcutsDialog::new();
+                let section = adw::ShortcutsSection::new(Some("Общие"));
+                for (title, key) in [
+                    ("Поиск", "<Control>f"),
+                    ("Настройки", "<Control>comma"),
+                    ("Главное меню", "F10"),
+                    ("Комбинации клавиш", "<Control>question"),
+                    ("Заблокировать, если задан пароль", "<Control>l"),
+                ] {
+                    section.add(adw::ShortcutsItem::new(title, key));
+                }
+                dialog.add(section);
+                dialog.present(Some(&window));
+            }
+        });
+        window.add_action(&shortcuts);
+        let about = gtk::gio::SimpleAction::new("about", None);
+        let parent = window.downgrade();
+        about.connect_activate(move |_, _| {
+            if let Some(window) = parent.upgrade() {
+                adw::AboutDialog::builder()
+                    .application_name("Gnomegram")
+                    .version(env!("CARGO_PKG_VERSION"))
+                    .comments("Клиент Telegram для GNOME")
+                    .build()
+                    .present(Some(&window));
+            }
+        });
+        window.add_action(&about);
 
         let chat_search_btn = gtk::ToggleButton::builder()
             .icon_name("system-search-symbolic")
@@ -483,10 +438,11 @@ impl ChatView {
             .build();
         connection_indicator.connect_clicked(move |_| on_open_settings());
         sidebar_header.pack_start(&connection_indicator);
+        sidebar_header.pack_end(&menu_btn);
         sidebar_header.pack_end(&chat_search_btn);
 
         let chat_search_entry = gtk::SearchEntry::builder()
-            .placeholder_text("Поиск по чатам...")
+            .placeholder_text("Поиск по чатам")
             .hexpand(true)
             .build();
         let chat_search_bar = gtk::SearchBar::builder()
@@ -546,6 +502,24 @@ impl ChatView {
             .css_classes(["navigation-sidebar"])
             .build();
 
+        let empty_list = gtk::Label::builder()
+            .label("Нет чатов")
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .margin_top(24)
+            .margin_start(12)
+            .margin_end(12)
+            .css_classes(["dim-label"])
+            .build();
+        sidebar_list.set_placeholder(Some(&empty_list));
+        let hint = empty_list.clone();
+        chat_search_entry.connect_search_changed(move |entry| {
+            hint.set_label(if entry.text().trim().is_empty() {
+                "Нет чатов"
+            } else {
+                "Чаты не найдены"
+            });
+        });
         let sidebar_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
@@ -580,7 +554,7 @@ impl ChatView {
             .child(&sidebar_toolbar)
             .build();
 
-        let chat_title = adw::WindowTitle::new("Выберите чат", "");
+        let chat_title = adw::WindowTitle::new("Gnomegram", "");
         let chat_title_btn = gtk::Button::builder()
             .child(&chat_title)
             .css_classes(["flat"])
@@ -625,7 +599,7 @@ impl ChatView {
         content_header.pack_start(&compact_indicator);
 
         let msg_search_entry = gtk::SearchEntry::builder()
-            .placeholder_text("Поиск в этом чате (Enter)...")
+            .placeholder_text("Поиск в чате")
             .hexpand(true)
             .build();
         let msg_search_bar = gtk::SearchBar::builder()
@@ -644,7 +618,7 @@ impl ChatView {
 
         let messages_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
+            .spacing(12)
             .margin_top(12)
             .margin_bottom(12)
             .margin_start(16)
@@ -655,10 +629,18 @@ impl ChatView {
             .orientation(gtk::Orientation::Vertical)
             .build();
         messages_container.append(&older_spinner);
-        messages_container.append(&messages_box);
+        let clamp = |child: &gtk::Box| {
+            adw::Clamp::builder()
+                .maximum_size(800)
+                .tightening_threshold(600)
+                .child(child)
+                .build()
+        };
+        messages_container.append(&clamp(&messages_box));
 
         let messages_scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&messages_container)
             .build();
 
@@ -671,6 +653,11 @@ impl ChatView {
 
         let search_status_label = gtk::Label::builder()
             .label("Введите текст и нажмите Enter")
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .justify(gtk::Justification::Center)
+            .margin_start(16)
+            .margin_end(16)
             .css_classes(["dim-label"])
             .margin_top(12)
             .margin_bottom(8)
@@ -691,7 +678,8 @@ impl ChatView {
 
         let search_scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
-            .child(&search_box)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&clamp(&search_box))
             .build();
 
         let content_stack = gtk::Stack::builder()
@@ -701,7 +689,23 @@ impl ChatView {
         content_stack.add_named(&messages_scroll, Some("messages"));
         content_stack.add_named(&loading_spinner, Some("loading"));
         content_stack.add_named(&search_scroll, Some("search"));
-        content_stack.set_visible_child_name("messages");
+        let empty = adw::StatusPage::builder()
+            .icon_name("chat-message-new-symbolic")
+            .title("Выберите чат")
+            .description("Откройте переписку из списка или найдите её через поиск")
+            .build();
+        content_stack.add_named(&empty, Some("empty"));
+        content_stack.set_visible_child_name("empty");
+        let search = msg_search_btn.clone();
+        let profile = side_profile_btn.clone();
+        let update_actions = move |stack: &gtk::Stack| {
+            let active = stack.visible_child_name().as_deref() != Some("empty");
+            chat_title_btn.set_sensitive(active);
+            search.set_visible(active);
+            profile.set_visible(active);
+        };
+        update_actions(&content_stack);
+        content_stack.connect_visible_child_name_notify(update_actions);
 
         let reply_label = gtk::Label::builder()
             .xalign(0.0)
@@ -733,12 +737,13 @@ impl ChatView {
             .css_classes(["heading"])
             .build();
         let sel_forward_btn = gtk::Button::builder()
-            .label("Переслать")
-            .css_classes(["pill"])
+            .icon_name("mail-forward-symbolic")
+            .tooltip_text("Переслать сообщения")
             .build();
         let sel_delete_btn = gtk::Button::builder()
-            .label("Удалить")
-            .css_classes(["destructive-action", "pill"])
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Удалить сообщения")
+            .css_classes(["destructive-action"])
             .build();
         let sel_cancel_btn = gtk::Button::builder()
             .icon_name("window-close-symbolic")
@@ -760,13 +765,16 @@ impl ChatView {
         selection_bar.append(&sel_cancel_btn);
 
         let msg_entry = gtk::Entry::builder()
-            .placeholder_text("Написать сообщение...")
+            .placeholder_text("Сообщение")
+            .css_classes(["composer"])
             .hexpand(true)
             .build();
 
         let send_btn = gtk::Button::builder()
             .icon_name("mail-send-symbolic")
-            .css_classes(["suggested-action"])
+            .tooltip_text("Отправить сообщение (Enter)")
+            .sensitive(false)
+            .css_classes(["suggested-action", "circular"])
             .build();
 
         let input_bar = gtk::Box::builder()
@@ -777,6 +785,9 @@ impl ChatView {
             .margin_start(12)
             .margin_end(12)
             .build();
+        let send = send_btn.clone();
+        msg_entry.connect_changed(move |entry| send.set_sensitive(!entry.text().trim().is_empty()));
+        input_bar.set_visible(false);
         input_bar.append(&msg_entry);
         input_bar.append(&send_btn);
 
@@ -793,7 +804,7 @@ impl ChatView {
             .vexpand(true)
             .build();
         chat_main_column.append(&content_stack);
-        chat_main_column.append(&bottom_area);
+        chat_main_column.append(&clamp(&bottom_area));
 
         let right_panel_container = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -916,12 +927,41 @@ impl ChatView {
             avatars_map,
             msg_avatars_map,
             msg_widgets,
-            msg_order,
-            peer_readers_state,
+
             current_messages_cache,
             current_is_group,
             current_unread_after_id,
         });
+
+        let find = gtk::gio::SimpleAction::new("find", None);
+        let view = Rc::downgrade(&this);
+        find.connect_activate(move |_, _| {
+            let Some(view) = view.upgrade() else { return };
+            if view.msg_search_btn.is_mapped() {
+                view.msg_search_btn.set_active(true);
+                view.msg_search_entry.grab_focus();
+            } else {
+                view.chat_search_btn.set_active(true);
+                view.chat_search_entry.grab_focus();
+            }
+        });
+        this.window.add_action(&find);
+        for action in [preferences, shortcuts, find, about] {
+            let update = {
+                let view = Rc::downgrade(&this);
+                move || {
+                    action.set_enabled(view.upgrade().is_some_and(|view| {
+                        view.widget.is_mapped() && view.window.visible_dialog().is_none()
+                    }));
+                }
+            };
+            update();
+            let mapped = update.clone();
+            this.widget.connect_map(move |_| mapped());
+            let unmapped = update.clone();
+            this.widget.connect_unmap(move |_| unmapped());
+            this.window.connect_visible_dialog_notify(move |_| update());
+        }
 
         {
             let me = Rc::clone(&this);
@@ -950,6 +990,20 @@ impl ChatView {
 
         {
             let me = Rc::clone(&this);
+            let keys = gtk::EventControllerKey::new();
+            let weak = Rc::downgrade(&this);
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape {
+                    if let Some(view) = weak.upgrade() {
+                        if view.reply_bar.is_visible() {
+                            view.clear_reply();
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            this.msg_entry.add_controller(keys);
             cancel_reply_btn.connect_clicked(move |_| me.clear_reply());
         }
         {
@@ -1047,7 +1101,8 @@ impl ChatView {
                     return;
                 }
                 if let Some(peer_id) = *me.active_peer_id.borrow() {
-                    me.search_status_label.set_label("Поиск...");
+                    me.search_results_list.remove_all();
+                    me.search_status_label.set_label("Поиск…");
                     me.content_stack.set_visible_child_name("search");
                     let _ = me
                         .cmd_tx
@@ -1057,8 +1112,8 @@ impl ChatView {
         }
         {
             let me = Rc::clone(&this);
-            this.msg_search_entry.connect_search_changed(move |entry| {
-                if entry.text().trim().is_empty() {
+            this.msg_search_entry.connect_changed(move |_| {
+                if me.content_stack.visible_child_name().as_deref() == Some("search") {
                     me.content_stack.set_visible_child_name("messages");
                 }
             });
@@ -1133,6 +1188,9 @@ impl ChatView {
 
         {
             let me = Rc::clone(&this);
+            let split = this.widget.clone();
+            this.sidebar_list
+                .connect_row_activated(move |_, _| split.set_show_content(true));
             this.sidebar_list.connect_row_selected(move |_, row| {
                 let Some(row) = row else { return };
                 let idx = row.index() as usize;
@@ -1150,19 +1208,6 @@ impl ChatView {
                     me.older_spinner.set_visible(false);
                     me.msg_search_btn.set_active(false);
                     me.input_bar.set_visible(dialog.can_send);
-
-                    if dialog.is_user && !dialog.is_saved_messages {
-                        me.peer_readers_state
-                            .borrow_mut()
-                            .entry(dialog.peer_id)
-                            .or_insert_with(|| {
-                                vec![ReaderInfo {
-                                    user_id: dialog.peer_id,
-                                    name: dialog.title.clone(),
-                                    avatar_path: dialog.avatar_path.clone(),
-                                }]
-                            });
-                    }
 
                     if let Some(history) = me.offline_history.borrow().as_ref() {
                         me.chat_title.set_title(&dialog.title);
@@ -1279,21 +1324,6 @@ impl ChatView {
         is_self || in_dialogs
     }
 
-    fn is_wide_chat_layout(&self) -> bool {
-        *self.is_wide_mode.borrow()
-            || self.right_panel_container.get_visible()
-            || self.window.width() >= WIDE_WINDOW_BREAKPOINT_PX
-    }
-
-    fn my_reader_info(&self) -> Option<ReaderInfo> {
-        let prof = self.my_profile_state.borrow();
-        prof.as_ref().map(|p| ReaderInfo {
-            user_id: p.peer_id,
-            name: p.name.clone(),
-            avatar_path: p.avatar_path.clone(),
-        })
-    }
-
     fn populate_messages_list(
         self: &Rc<Self>,
         msgs: &[MessageInfo],
@@ -1305,7 +1335,6 @@ impl ChatView {
         }
         self.msg_avatars_map.borrow_mut().clear();
         self.msg_widgets.borrow_mut().clear();
-        self.msg_order.borrow_mut().clear();
 
         let unread_index =
             unread_after_id.and_then(|id| msgs.iter().position(|m| !m.outgoing && m.id > id));
@@ -1313,8 +1342,8 @@ impl ChatView {
         let mut prev_day_key: Option<(i32, i32, i32)> = None;
 
         let is_saved = self.is_saved_messages_active();
-        let wide = self.is_wide_chat_layout();
         let mut run = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let mut show_sender = true;
         for (index, msg) in msgs.iter().enumerate() {
             let show_av = avatar_at(msgs, index, unread_index);
             let cur_day = local_day_key(msg.timestamp_secs);
@@ -1333,37 +1362,28 @@ impl ChatView {
                 unread_divider = Some(divider);
             }
 
-            let widget = self.build_message_widget(msg, wide);
-            if !is_saved && (!msg.outgoing || wide) {
-                run.append(&widget);
-                if show_av {
+            run.append(&self.build_message_widget(msg, show_sender));
+            show_sender = show_av;
+            if show_av {
+                if is_saved {
+                    self.messages_box.append(&run);
+                } else {
                     let photo = if msg.outgoing {
                         self.own_message_avatar(msg).upcast::<gtk::Widget>()
                     } else {
                         self.sender_avatar(msg, is_group).upcast::<gtk::Widget>()
                     };
-                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                    row.append(&avatar_column(
-                        &photo,
-                        &self.messages_container,
-                        &self.messages_scroll.vadjustment(),
-                    ));
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                    photo.set_valign(gtk::Align::Start);
+                    row.append(&photo);
                     row.append(&run);
                     self.messages_box.append(&row);
-                    run = gtk::Box::new(gtk::Orientation::Vertical, 4);
                 }
-            } else {
-                self.messages_box.append(&widget);
+                run = gtk::Box::new(gtk::Orientation::Vertical, 4);
             }
-            self.msg_order.borrow_mut().push((
-                msg.id,
-                msg.outgoing,
-                msg.status,
-                msg.readers.clone(),
-            ));
         }
 
-        self.recompute_last_read_avatars();
+        self.recompute_receipts();
         unread_divider
     }
 
@@ -1377,68 +1397,155 @@ impl ChatView {
         let _ = self.populate_messages_list(&msgs, is_group, unread_after);
     }
 
-    fn recompute_last_read_avatars(self: &Rc<Self>) {
-        let order = self.msg_order.borrow().clone();
-        let mut widgets = self.msg_widgets.borrow_mut();
+    fn supports_receipts(&self) -> bool {
+        let peer = *self.active_peer_id.borrow();
+        !self.is_saved_messages_active()
+            && !self
+                .dialogs_state
+                .borrow()
+                .iter()
+                .any(|d| Some(d.peer_id) == peer && (d.is_bot || (d.is_channel && !d.is_group)))
+    }
 
-        for (id, outgoing, _, _) in &order {
-            if *outgoing {
-                if let Some(entry) = widgets.get_mut(id) {
-                    apply_message_status_ui(
-                        entry,
-                        MessageStatus::Sent,
-                        &[],
-                        None,
-                        &self.texture_cache,
-                    );
-                }
-            }
-        }
-
-        let last_out_id = order
-            .iter()
-            .rev()
-            .find(|(_, outgoing, status, _)| {
-                *outgoing && !matches!(status, MessageStatus::Sending | MessageStatus::Failed)
-            })
-            .map(|(id, _, _, _)| *id);
-
-        let mut last_msg_for_reader: HashMap<i64, (i32, ReaderInfo)> = HashMap::new();
-        for (id, outgoing, status, readers) in &order {
-            if *outgoing && *status == MessageStatus::Read {
-                for r in readers {
-                    last_msg_for_reader.insert(r.user_id, (*id, r.clone()));
-                }
-            }
-        }
-
-        let mut per_msg_readers: HashMap<i32, Vec<ReaderInfo>> = HashMap::new();
-        for (_, (msg_id, r)) in last_msg_for_reader {
-            per_msg_readers.entry(msg_id).or_default().push(r);
-        }
-
-        if let Some(out_id) = last_out_id {
-            if let Some(me_reader) = self.my_reader_info() {
-                let list = per_msg_readers.entry(out_id).or_default();
-                if !list.iter().any(|r| r.user_id == me_reader.user_id) {
-                    list.push(me_reader);
-                }
-            }
-        }
-
-        for (id, outgoing, status, _) in &order {
-            if !*outgoing {
+    // A read update can arrive before the local send has its server ID.
+    fn sync_read_position(&self) {
+        let peer = *self.active_peer_id.borrow();
+        let dialogs = self.dialogs_state.borrow();
+        let Some(d) = dialogs.iter().find(|d| Some(d.peer_id) == peer) else {
+            return;
+        };
+        for m in self.current_messages_cache.borrow_mut().iter_mut() {
+            if !m.outgoing || m.id <= 0 {
                 continue;
             }
-            if let Some(entry) = widgets.get_mut(id) {
-                let effective_status = if per_msg_readers.contains_key(id) {
-                    MessageStatus::Read
-                } else {
-                    *status
-                };
-                let list = per_msg_readers.remove(id).unwrap_or_default();
-                apply_message_status_ui(entry, effective_status, &list, None, &self.texture_cache);
+            if m.id <= d.read_outbox_max_id && m.status == MessageStatus::Sent {
+                m.status = MessageStatus::Read;
             }
+            if m.status == MessageStatus::Read
+                && m.readers.is_empty()
+                && d.is_user
+                && !d.is_saved_messages
+                && !d.is_bot
+            {
+                m.readers.push(ReaderInfo {
+                    user_id: d.peer_id,
+                    name: d.title.clone(),
+                    avatar_path: d.avatar_path.clone(),
+                });
+            }
+        }
+    }
+
+    fn recompute_receipts(self: &Rc<Self>) {
+        self.sync_read_position();
+        let mut widgets = self.msg_widgets.borrow_mut();
+        let mut seen = HashSet::new();
+        let enabled = self.supports_receipts();
+        let group = *self.current_is_group.borrow();
+        let mut boundary = true;
+        for msg in self
+            .current_messages_cache
+            .borrow()
+            .iter()
+            .rev()
+            .filter(|m| m.outgoing)
+        {
+            if let Some(entry) = widgets.get_mut(&msg.id) {
+                let mut latest = Vec::new();
+                let read = enabled && msg.status == MessageStatus::Read;
+                if let Some((mark, caption)) = &entry.receipt {
+                    let visible =
+                        enabled && matches!(msg.status, MessageStatus::Sent | MessageStatus::Read);
+                    mark.set_visible(visible);
+                    if visible {
+                        let (symbol, description) = match (read, group) {
+                            (false, _) => ("✓", "Отправлено. Подтверждения прочтения пока нет"),
+                            (true, true) => ("✓✓", "Прочитал хотя бы один участник"),
+                            (true, false) => ("✓✓", "Прочитано собеседником"),
+                        };
+                        mark.set_label(symbol);
+                        mark.set_tooltip_text(Some(description));
+                        mark.update_property(&[gtk::accessible::Property::Label(description)]);
+                        if read {
+                            mark.add_css_class("accent");
+                        } else {
+                            mark.remove_css_class("accent");
+                        }
+                    }
+                    caption.set_visible(read && boundary);
+                    if read && boundary {
+                        caption.set_label(if group {
+                            "Прочитал хотя бы один участник"
+                        } else {
+                            "Прочитано до этого сообщения"
+                        });
+                    }
+                }
+                if read {
+                    boundary = false;
+                    latest.extend(
+                        msg.readers
+                            .iter()
+                            .filter(|r| seen.insert(r.user_id))
+                            .cloned(),
+                    );
+                }
+                if let Some((_, caption)) = &entry.receipt {
+                    if let Some(footer) = caption.parent() {
+                        footer.set_visible(caption.get_visible() || !latest.is_empty());
+                    }
+                }
+                apply_message_status_ui(entry, msg.status, &latest, None, &self.texture_cache);
+            }
+        }
+    }
+    fn refresh_group_readers(&self, peer_id: i64) {
+        if !*self.current_is_group.borrow() || self.offline_history.borrow().is_some() {
+            return;
+        }
+        if let Some(m) = self
+            .current_messages_cache
+            .borrow()
+            .iter()
+            .rev()
+            .find(|m| m.outgoing && m.id > 0 && m.status == MessageStatus::Read)
+        {
+            let _ = self.cmd_tx.send(TgCommand::LoadReaders {
+                peer_id,
+                msg_id: m.id,
+                show: false,
+            });
+        }
+    }
+    pub fn on_message_readers(
+        self: &Rc<Self>,
+        peer_id: i64,
+        msg_id: i32,
+        show: bool,
+        readers: Option<Vec<ReaderInfo>>,
+    ) {
+        if *self.active_peer_id.borrow() != Some(peer_id) {
+            return;
+        }
+        if let Some(list) = &readers {
+            let mut cache = self.current_messages_cache.borrow_mut();
+            let Some(m) = cache.iter_mut().find(|m| m.id == msg_id && m.outgoing) else {
+                return;
+            };
+            if !list.is_empty() {
+                m.status = MessageStatus::Read;
+            }
+            m.readers = list.clone();
+            drop(cache);
+            self.recompute_receipts();
+        }
+        if show {
+            show_readers_dialog(
+                &self.window,
+                &self.texture_cache,
+                &self.cmd_tx,
+                readers.unwrap_or_default(),
+            );
         }
     }
 
@@ -1580,7 +1687,8 @@ impl ChatView {
     }
 
     pub fn start_side_profile(&self, request: std::sync::Arc<i64>, name: &str) {
-        if !*self.is_wide_mode.borrow() || !*self.right_panel_wanted.borrow()
+        if !*self.is_wide_mode.borrow()
+            || !*self.right_panel_wanted.borrow()
             || *self.active_peer_id.borrow() != Some(*request)
         {
             return;
@@ -1594,7 +1702,8 @@ impl ChatView {
 
     pub fn set_side_profile(self: &Rc<Self>, profile: &ProfileInfo) {
         if *self.active_peer_id.borrow() != Some(profile.peer_id)
-            || !*self.is_wide_mode.borrow() || !*self.right_panel_wanted.borrow()
+            || !*self.is_wide_mode.borrow()
+            || !*self.right_panel_wanted.borrow()
         {
             return;
         }
@@ -1637,14 +1746,19 @@ impl ChatView {
         }
     }
 
-    pub fn set_search_results(&self, peer_id: i64, query: String, messages: Vec<MessageInfo>) {
-        if *self.active_peer_id.borrow() != Some(peer_id) {
+    pub fn set_search_results(
+        self: &Rc<Self>,
+        peer_id: i64,
+        query: String,
+        messages: Vec<MessageInfo>,
+    ) {
+        if *self.active_peer_id.borrow() != Some(peer_id)
+            || !self.msg_search_btn.is_active()
+            || self.msg_search_entry.text().trim() != query
+        {
             return;
         }
-        while let Some(c) = self.search_results_list.first_child() {
-            self.search_results_list.remove(&c);
-        }
-
+        self.search_results_list.remove_all();
         if messages.is_empty() {
             self.search_status_label
                 .set_label(&format!("По запросу «{query}» ничего не найдено"));
@@ -1660,6 +1774,26 @@ impl ChatView {
                     .subtitle_lines(3)
                     .use_markup(false)
                     .build();
+                let date = format_day_label_ru(m.timestamp_secs).unwrap_or_default();
+                let time = gtk::Label::builder()
+                    .label(format!("{date}\n{}", m.timestamp))
+                    .justify(gtk::Justification::Right)
+                    .css_classes(["caption", "dim-label"])
+                    .build();
+                row.add_suffix(&time);
+                if self.msg_widgets.borrow().contains_key(&m.id) {
+                    let id = m.id;
+                    let weak = Rc::downgrade(self);
+                    row.set_activatable(true);
+                    row.set_tooltip_text(Some("Показать в чате"));
+                    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                    row.connect_activated(move |_| {
+                        if let Some(view) = weak.upgrade() {
+                            view.msg_search_btn.set_active(false);
+                            view.jump_to_message(id);
+                        }
+                    });
+                }
                 self.search_results_list.append(&row);
             }
         }
@@ -1872,6 +2006,13 @@ impl ChatView {
             .find(|d| d.peer_id == peer_id)
         {
             d.is_muted = is_muted;
+            if let Some((_, badge)) = self.unread_badges.borrow().get(&peer_id) {
+                if is_muted {
+                    badge.add_css_class("muted");
+                } else {
+                    badge.remove_css_class("muted");
+                }
+            }
         }
         if let Some(h) = self.side_profile_handle.borrow().as_ref() {
             if h.peer_id == peer_id {
@@ -1893,6 +2034,7 @@ impl ChatView {
             if let Some(row) = self.sidebar_list.row_at_index(idx as i32) {
                 row.set_visible(true);
                 self.sidebar_list.select_row(Some(&row));
+                self.widget.set_show_content(true);
                 return;
             }
         }
@@ -1930,13 +2072,14 @@ impl ChatView {
         self.offline_history.replace(None);
         self.active_peer_id.replace(None);
         self.current_messages_cache.borrow_mut().clear();
-        self.peer_readers_state.borrow_mut().clear();
+
         self.drafts.borrow_mut().clear();
         self.msg_entry.set_text("");
-        self.chat_title.set_title("");
+        self.chat_title.set_title("Gnomegram");
         self.input_bar.set_visible(false);
         self.widget.set_show_content(false);
         self.populate_messages_list(&[], false, None);
+        self.content_stack.set_visible_child_name("empty");
         self.set_dialogs(Vec::new());
     }
 
@@ -1973,9 +2116,14 @@ impl ChatView {
             self.sidebar_list.append(&row);
         }
         *self.dialogs_state.borrow_mut() = dialogs;
+        self.recompute_receipts();
         self.rebuild_folder_bars();
         self.apply_folder_filter();
         let active = *self.active_peer_id.borrow();
+        // Refreshing the list must not reopen a chat after navigating back.
+        if self.widget.is_collapsed() && !self.widget.shows_content() {
+            return;
+        }
         if let Some(id) = active {
             if let Some(row) = self.dialog_rows.borrow().get(&id) {
                 self.sidebar_list.select_row(Some(row));
@@ -2025,8 +2173,8 @@ impl ChatView {
         }
 
         let mut changed = false;
-        for (_, _, _, readers) in self.msg_order.borrow_mut().iter_mut() {
-            for r in readers.iter_mut() {
+        for m in self.current_messages_cache.borrow_mut().iter_mut() {
+            for r in &mut m.readers {
                 if r.user_id == peer_id {
                     r.avatar_path = Some(path.clone());
                     changed = true;
@@ -2034,7 +2182,7 @@ impl ChatView {
             }
         }
         if changed || my_id == Some(peer_id) {
-            self.recompute_last_read_avatars();
+            self.recompute_receipts();
         }
     }
 
@@ -2043,7 +2191,7 @@ impl ChatView {
         peer_id: i64,
         is_group: bool,
         can_send: bool,
-        mut messages: Vec<MessageInfo>,
+        messages: Vec<MessageInfo>,
         has_more: bool,
         unread_after_id: Option<i32>,
     ) {
@@ -2057,60 +2205,12 @@ impl ChatView {
         *self.current_is_group.borrow_mut() = is_group;
         *self.current_unread_after_id.borrow_mut() = unread_after_id;
 
-        let group_fallback_readers = if is_group {
-            let mut map: HashMap<i64, ReaderInfo> = HashMap::new();
-            for m in &messages {
-                if !m.outgoing {
-                    if let Some(sid) = m.sender_id {
-                        map.entry(sid).or_insert_with(|| ReaderInfo {
-                            user_id: sid,
-                            name: m.sender.clone(),
-                            avatar_path: m.sender_avatar_path.clone(),
-                        });
-                    }
-                }
-            }
-            if let Some(extra) = self.peer_readers_state.borrow().get(&peer_id) {
-                for r in extra {
-                    map.entry(r.user_id).or_insert_with(|| r.clone());
-                }
-            }
-            map.into_values().collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-
-        for msg in &mut messages {
-            if msg.outgoing && msg.status == MessageStatus::Read && msg.readers.is_empty() {
-                if is_group && !group_fallback_readers.is_empty() {
-                    msg.readers = group_fallback_readers.clone();
-                } else if let Some(d) = self
-                    .dialogs_state
-                    .borrow()
-                    .iter()
-                    .find(|d| d.peer_id == peer_id)
-                {
-                    if d.is_user && !d.is_saved_messages {
-                        msg.readers.push(ReaderInfo {
-                            user_id: d.peer_id,
-                            name: d.title.clone(),
-                            avatar_path: d.avatar_path.clone(),
-                        });
-                    }
-                }
-            }
-            if !msg.readers.is_empty() {
-                self.peer_readers_state
-                    .borrow_mut()
-                    .insert(peer_id, msg.readers.clone());
-            }
-        }
-
         *self.current_messages_cache.borrow_mut() = messages.clone();
         *self.oldest_msg_id.borrow_mut() = messages.first().map(|m| m.id);
         *self.has_more_older.borrow_mut() = has_more;
 
         let unread_divider = self.populate_messages_list(&messages, is_group, unread_after_id);
+        self.refresh_group_readers(peer_id);
 
         if let Some(last_msg) = messages
             .last()
@@ -2207,20 +2307,6 @@ impl ChatView {
             },
         );
 
-        if *self.current_is_group.borrow() && !message.outgoing {
-            if let Some(sid) = message.sender_id {
-                let mut map = self.peer_readers_state.borrow_mut();
-                let list = map.entry(peer_id).or_default();
-                if !list.iter().any(|r| r.user_id == sid) {
-                    list.push(ReaderInfo {
-                        user_id: sid,
-                        name: message.sender.clone(),
-                        avatar_path: message.sender_avatar_path.clone(),
-                    });
-                }
-            }
-        }
-
         let is_open = *self.active_peer_id.borrow() == Some(peer_id);
         if is_open {
             if !self.msg_widgets.borrow().contains_key(&message.id) {
@@ -2280,17 +2366,14 @@ impl ChatView {
     }
 
     pub fn on_outbox_read(self: &Rc<Self>, peer_id: i64, max_id: i32, readers: Vec<ReaderInfo>) {
-        let mut effective_readers = readers;
-        if effective_readers.is_empty() {
-            if let Some(saved) = self.peer_readers_state.borrow().get(&peer_id) {
-                effective_readers = saved.clone();
-            }
-        } else {
-            self.peer_readers_state
-                .borrow_mut()
-                .insert(peer_id, effective_readers.clone());
+        if let Some(d) = self
+            .dialogs_state
+            .borrow_mut()
+            .iter_mut()
+            .find(|d| d.peer_id == peer_id)
+        {
+            d.read_outbox_max_id = d.read_outbox_max_id.max(max_id);
         }
-
         if *self.active_peer_id.borrow() != Some(peer_id) {
             return;
         }
@@ -2299,13 +2382,14 @@ impl ChatView {
             for m in cache.iter_mut() {
                 if m.outgoing && m.id > 0 && m.id <= max_id {
                     m.status = MessageStatus::Read;
-                    if !effective_readers.is_empty() {
-                        m.readers = effective_readers.clone();
+                    if !readers.is_empty() {
+                        m.readers = readers.clone();
                     }
                 }
             }
         }
-        self.recompute_last_read_avatars();
+        self.recompute_receipts();
+        self.refresh_group_readers(peer_id);
     }
 
     pub fn on_messages_deleted(self: &Rc<Self>, peer_id: i64, ids: &[i32]) {
@@ -2350,44 +2434,137 @@ impl ChatView {
             .button(3)
             .propagation_phase(gtk::PropagationPhase::Capture)
             .build();
-        let me = Rc::clone(self);
-        let msg_id = msg.id;
-        let msg_sender = msg.sender.clone();
-        let msg_text = msg.text.clone();
-        let widget_ref: gtk::Widget = target.upcast_ref::<gtk::Widget>().clone();
+        let weak = Rc::downgrade(self);
+        let id = msg.id;
+        let open = move |parent: gtk::Widget, x, y| {
+            if let Some(view) = weak.upgrade() {
+                view.open_message_menu(&parent, x, y, id);
+            }
+        };
+        let touch_open = open.clone();
+        let press = gtk::GestureLongPress::builder()
+            .touch_only(true)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        press.connect_pressed(move |gesture, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            touch_open(gesture.widget().unwrap(), x, y);
+        });
+        target.add_controller(press);
         right_click.connect_pressed(move |gesture, _, x, y| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            me.show_message_context_menu(&widget_ref, x, y, msg_id, &msg_sender, &msg_text);
+            open(gesture.widget().unwrap(), x, y);
         });
         target.add_controller(right_click);
     }
 
-    fn build_sender_header_row(&self, msg: &MessageInfo) -> gtk::Box {
-        let top_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(10)
-            .margin_top(8)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
+    fn open_message_menu(self: &Rc<Self>, parent: &gtk::Widget, x: f64, y: f64, id: i32) {
+        if *self.selection_mode.borrow() {
+            return;
+        }
+        if let Some(msg) = self
+            .current_messages_cache
+            .borrow()
+            .iter()
+            .find(|m| m.id == id)
+        {
+            self.show_message_context_menu(parent, x, y, id, &msg.sender, &msg.text);
+        }
+    }
 
-        let sender_lbl = gtk::Label::builder()
-            .label(&msg.sender)
-            .halign(gtk::Align::Start)
-            .hexpand(true)
-            .css_classes(["sender-name-accent"])
+    fn message_actions(self: &Rc<Self>, msg: &MessageInfo) -> gtk::Box {
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        bar.set_valign(gtk::Align::Center);
+        bar.add_css_class("message-actions");
+        let quick = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        quick.add_css_class("quick-actions");
+        self.widget
+            .bind_property("collapsed", &quick, "visible")
+            .invert_boolean()
+            .sync_create()
             .build();
-
-        let time_lbl = gtk::Label::builder()
-            .label(&msg.timestamp)
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::Center)
-            .css_classes(["msg-time-label"])
+        bar.append(&quick);
+        let button = |parent: &gtk::Box, icon: &str, title: &str| {
+            let btn = gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(title)
+                .css_classes(["flat", "circular"])
+                .build();
+            parent.append(&btn);
+            btn
+        };
+        let id = msg.id;
+        if id > 0 {
+            let reply = button(&quick, "mail-reply-sender-symbolic", "Ответить");
+            self.input_bar
+                .bind_property("visible", &reply, "visible")
+                .sync_create()
+                .build();
+            let weak = Rc::downgrade(self);
+            reply.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    if let Some(m) = view
+                        .current_messages_cache
+                        .borrow()
+                        .iter()
+                        .find(|m| m.id == id)
+                    {
+                        view.set_reply(id, &m.sender, &m.text);
+                    }
+                }
+            });
+        }
+        let text = msg.text.clone();
+        let weak = Rc::downgrade(self);
+        button(&quick, "edit-copy-symbolic", "Копировать").connect_clicked(move |btn| {
+            btn.clipboard().set_text(&text);
+            if let Some(view) = weak.upgrade() {
+                view.toast_overlay
+                    .add_toast(adw::Toast::new("Текст скопирован"));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        button(&bar, "view-more-symbolic", "Действия с сообщением").connect_clicked(move |btn| {
+            if let Some(view) = weak.upgrade() {
+                view.open_message_menu(
+                    btn.upcast_ref(),
+                    f64::from(btn.width()) / 2.,
+                    f64::from(btn.height()),
+                    id,
+                );
+            }
+        });
+        self.selection_bar
+            .bind_property("visible", &bar, "visible")
+            .invert_boolean()
+            .sync_create()
             .build();
+        bar
+    }
 
-        top_row.append(&sender_lbl);
-        top_row.append(&time_lbl);
-        top_row
+    fn jump_to_message(&self, id: i32) {
+        let row = self
+            .msg_widgets
+            .borrow()
+            .get(&id)
+            .and_then(|entry| entry.check_btn.parent());
+        if let Some(row) = row {
+            if let Some(bounds) = row.compute_bounds(&self.messages_container) {
+                let adj = self.messages_scroll.vadjustment();
+                adj.set_value(
+                    f64::from(bounds.y())
+                        - (adj.page_size() - f64::from(bounds.height())).max(0.) / 2.,
+                );
+                row.add_css_class("message-highlight");
+                glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+                    row.remove_css_class("message-highlight")
+                });
+                return;
+            }
+        }
+        self.toast_overlay.add_toast(adw::Toast::new(
+            "Исходного сообщения нет в загруженной истории",
+        ));
     }
 
     fn sender_avatar(&self, msg: &MessageInfo, is_group: bool) -> gtk::Button {
@@ -2473,7 +2650,7 @@ impl ChatView {
         avatar
     }
 
-    fn build_message_widget(self: &Rc<Self>, msg: &MessageInfo, place_left: bool) -> gtk::Widget {
+    fn build_message_widget(self: &Rc<Self>, msg: &MessageInfo, show_sender: bool) -> gtk::Widget {
         let outer = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
@@ -2481,6 +2658,7 @@ impl ChatView {
 
         let check_btn = gtk::CheckButton::builder()
             .valign(gtk::Align::Center)
+            .active(self.selected_ids.borrow().contains(&msg.id))
             .visible(*self.selection_mode.borrow() && msg.id > 0)
             .build();
 
@@ -2509,26 +2687,51 @@ impl ChatView {
             });
         }
 
-        let bubble = gtk::Box::builder()
+        let content = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .halign(gtk::Align::Start)
-            .css_classes(["card", "message-bubble"])
+            .spacing(2)
+            .hexpand(true)
             .build();
+        outer.append(&check_btn);
+        outer.append(&content);
+        let sender = gtk::Label::builder()
+            .label(&msg.sender)
+            .visible(show_sender)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .xalign(0.)
+            .css_classes(["sender-name-accent"])
+            .build();
+        content.append(&sender);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header.set_valign(gtk::Align::Start);
+        let time = gtk::Label::builder()
+            .label(&msg.timestamp)
+            .css_classes(["caption", "dim-label", "numeric"])
+            .build();
+        header.append(&time);
+        content.add_css_class("message-content");
+        header.append(&self.message_actions(msg));
 
-        bubble.append(&self.build_sender_header_row(msg));
-
-        if let Some(preview) = &msg.reply_preview {
+        if let Some(id) = msg.reply_to_id {
+            let preview = msg.reply_preview.as_deref().unwrap_or("Исходное сообщение");
             let reply_lbl = gtk::Label::builder()
                 .label(preview)
                 .halign(gtk::Align::Start)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
-                .max_width_chars(38)
                 .css_classes(["dim-label", "reply-quote"])
-                .margin_start(12)
-                .margin_end(12)
                 .build();
-            bubble.append(&reply_lbl);
+            let quote = gtk::Button::builder()
+                .child(&reply_lbl)
+                .css_classes(["flat"])
+                .tooltip_text("Перейти к сообщению")
+                .build();
+            let weak = Rc::downgrade(self);
+            quote.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.jump_to_message(id);
+                }
+            });
+            content.append(&quote);
         }
 
         let markup = linkify_markup(&msg.text);
@@ -2537,13 +2740,8 @@ impl ChatView {
             .label(&markup)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .max_width_chars(MAX_BUBBLE_CHARS)
-            .halign(gtk::Align::Start)
             .xalign(0.0)
             .selectable(true)
-            .margin_bottom(8)
-            .margin_start(12)
-            .margin_end(12)
             .build();
 
         {
@@ -2553,32 +2751,27 @@ impl ChatView {
                 glib::Propagation::Stop
             });
         }
-        bubble.append(&text_lbl);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        text_lbl.set_hexpand(true);
+        line.append(&text_lbl);
+        line.append(&header);
+        content.append(&line);
 
-        self.attach_context_menu_gesture(&bubble, msg);
-        self.attach_context_menu_gesture(&text_lbl, msg);
+        self.attach_context_menu_gesture(&content, msg);
 
-        let bubble_clamp = adw::Clamp::builder()
-            .maximum_size(MAX_BUBBLE_WIDTH_PX)
-            .tightening_threshold(320)
-            .halign(gtk::Align::Start)
-            .child(&bubble)
-            .build();
-
+        let mut receipt = None;
         let mut sending_icon_opt = None;
         let mut failed_icon_opt = None;
         let mut readers_btn_opt = None;
         let mut readers_box_opt = None;
-        let readers_list_state: Rc<RefCell<Vec<ReaderInfo>>> =
-            Rc::new(RefCell::new(msg.readers.clone()));
 
         if msg.outgoing {
-            let send_icon = gtk::Image::builder()
-                .icon_name("alarm-symbolic")
-                .pixel_size(16)
+            let send_icon = adw::Spinner::builder()
+                .width_request(16)
+                .height_request(16)
                 .valign(gtk::Align::Center)
                 .css_classes(["dim-label"])
-                .tooltip_text("Отправляется...")
+                .tooltip_text("Отправляется…")
                 .visible(msg.status == MessageStatus::Sending)
                 .build();
 
@@ -2593,71 +2786,60 @@ impl ChatView {
 
             let readers_box = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
-                .spacing(3)
-                .halign(if place_left {
-                    gtk::Align::Start
-                } else {
-                    gtk::Align::End
-                })
+                .spacing(0)
+                .halign(gtk::Align::End)
                 .valign(gtk::Align::Center)
                 .build();
 
             let readers_btn = gtk::Button::builder()
                 .child(&readers_box)
-                .css_classes(["flat", "circular", "readers-strip-btn"])
-                .halign(if place_left {
-                    gtk::Align::Start
-                } else {
-                    gtk::Align::End
-                })
+                .css_classes(["flat", "readers-strip-btn"])
+                .halign(gtk::Align::End)
                 .visible(false)
                 .build();
 
             {
                 let me = Rc::clone(self);
-                let state_ref = Rc::clone(&readers_list_state);
+                let id = msg.id;
                 readers_btn.connect_clicked(move |_| {
-                    let list = state_ref.borrow().clone();
+                    let Some(list) = me
+                        .current_messages_cache
+                        .borrow()
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map(|m| m.readers.clone())
+                    else {
+                        return;
+                    };
                     show_readers_dialog(&me.window, &me.texture_cache, &me.cmd_tx, list);
                 });
             }
 
-            let out_col = gtk::Box::builder()
-                .orientation(gtk::Orientation::Vertical)
-                .spacing(2)
-                .halign(if place_left {
-                    gtk::Align::Start
-                } else {
-                    gtk::Align::End
-                })
+            header.insert_child_after(&send_icon, header.first_child().as_ref());
+            header.insert_child_after(&err_icon, Some(&send_icon));
+            let mark = gtk::Label::builder()
+                .css_classes(["caption", "numeric"])
+                .visible(false)
                 .build();
-
-            if place_left {
-                out_col.append(&bubble_clamp);
-                out_col.append(&readers_btn);
-                outer.append(&check_btn);
-                outer.append(&out_col);
-                outer.append(&send_icon);
-                outer.append(&err_icon);
-            } else {
-                let spacer = gtk::Box::builder().hexpand(true).build();
-                outer.append(&spacer);
-                outer.append(&send_icon);
-                outer.append(&err_icon);
-                outer.append(&check_btn);
-
-                out_col.append(&bubble_clamp);
-                out_col.append(&readers_btn);
-                outer.append(&out_col);
-            }
+            header.insert_child_after(&mark, Some(&err_icon));
+            let caption = gtk::Label::builder()
+                .css_classes(["caption", "dim-label"])
+                .xalign(1.)
+                .wrap(true)
+                .hexpand(true)
+                .visible(false)
+                .build();
+            let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            footer.append(&caption);
+            footer.append(&readers_btn);
+            footer.set_halign(gtk::Align::End);
+            content.append(&footer);
+            receipt = Some((mark, caption));
 
             sending_icon_opt = Some(send_icon);
             failed_icon_opt = Some(err_icon);
             readers_btn_opt = Some(readers_btn);
             readers_box_opt = Some(readers_box);
-        } else {
-            outer.append(&check_btn);
-            outer.append(&bubble_clamp);
         }
 
         let row_widget: gtk::Widget = outer.upcast();
@@ -2665,11 +2847,12 @@ impl ChatView {
             msg.id,
             MsgWidgetEntry {
                 check_btn,
+                receipt,
                 sending_icon: sending_icon_opt,
                 failed_icon: failed_icon_opt,
                 readers_btn: readers_btn_opt,
                 readers_box: readers_box_opt,
-                readers_list: readers_list_state,
+
                 outgoing: msg.outgoing,
             },
         );
@@ -2715,25 +2898,38 @@ impl ChatView {
                 })
                 .build();
 
-            let pop = popover.clone();
+            let pop = popover.downgrade();
             btn.connect_clicked(move |_| {
-                pop.popdown();
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
                 on_click();
             });
             menu_box.append(&btn);
         };
 
+        if let Some(msg) = self
+            .current_messages_cache
+            .borrow()
+            .iter()
+            .find(|m| m.id == msg_id && m.outgoing && msg_id > 0 && self.supports_receipts())
         {
             let me = Rc::clone(self);
-            let current_readers: Vec<ReaderInfo> = me
-                .active_peer_id
-                .borrow()
-                .and_then(|pid| me.peer_readers_state.borrow().get(&pid).cloned())
-                .unwrap_or_default();
+            let current_readers = msg.readers.clone();
             add_item(
                 "Кто прочитал",
                 false,
                 Box::new(move || {
+                    if *me.current_is_group.borrow() && me.offline_history.borrow().is_none() {
+                        if let Some(peer_id) = *me.active_peer_id.borrow() {
+                            let _ = me.cmd_tx.send(TgCommand::LoadReaders {
+                                peer_id,
+                                msg_id,
+                                show: true,
+                            });
+                            return;
+                        }
+                    }
                     show_readers_dialog(
                         &me.window,
                         &me.texture_cache,
@@ -2744,7 +2940,7 @@ impl ChatView {
             );
         }
 
-        if msg_id > 0 {
+        if msg_id > 0 && self.input_bar.is_visible() {
             let me = Rc::clone(self);
             let s = sender.to_string();
             let t = text.to_string();
@@ -2874,10 +3070,16 @@ mod avatar_tests {
             Rc::default(),
             Rc::new(RefCell::new(AppSettings::parse("", None))),
         );
-        window.set_content(Some(&view.widget));
+        let layout = super::super::adaptive_chat_layout(&view.widget);
+        window.set_content(Some(&layout));
+        assert_eq!(
+            view.content_stack.visible_child_name().as_deref(),
+            Some("empty")
+        );
         view.widget.set_show_content(true);
         view.active_peer_id.replace(Some(7));
-        let rows: Vec<_> = (1..=24)
+        view.content_stack.set_visible_child_name("messages");
+        let rows: Vec<_> = (1..=48)
             .map(|id| MessageInfo {
                 id,
                 text: format!("Тест {id}"),
@@ -2886,27 +3088,64 @@ mod avatar_tests {
             .collect();
         view.current_messages_cache.replace(rows.clone());
         view.populate_messages_list(&rows, false, None);
+        let sender_text = |id| {
+            let row = view.msg_widgets.borrow()[&id].check_btn.parent().unwrap();
+            let content = row.last_child().unwrap();
+            let name = content
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Label>()
+                .unwrap();
+            if name.get_visible() {
+                name.text().to_string()
+            } else {
+                String::new()
+            }
+        };
+        assert_eq!(sender_text(1).as_str(), rows[0].sender);
+        assert!(sender_text(2).is_empty());
+        view.populate_messages_list(&rows, false, Some(1));
+        assert_eq!(sender_text(2).as_str(), rows[1].sender);
+        assert!(sender_text(3).is_empty());
+        view.populate_messages_list(&rows, false, None);
         window.present();
         let settle = || {
             let context = glib::MainContext::default();
             context.block_on(glib::timeout_future(Duration::from_millis(120)));
         };
         settle();
+        let bounds = |id| {
+            view.msg_widgets.borrow()[&id]
+                .check_btn
+                .parent()
+                .unwrap()
+                .compute_bounds(&view.messages_container)
+                .unwrap()
+        };
+        assert!((bounds(3).y() - bounds(2).y() - bounds(2).height() - 4.).abs() < 1.);
+        assert!(bounds(1).height() > bounds(2).height());
         let adjustment = view.messages_scroll.vadjustment();
         assert!(adjustment.upper() > adjustment.page_size() * 2.);
+        view.jump_to_message(48);
+        assert!(adjustment.value() > adjustment.page_size());
+        view.enter_selection_mode(12);
+        view.populate_messages_list(&rows, false, None);
+        assert!(view.msg_widgets.borrow()[&12].check_btn.is_active());
+        view.exit_selection_mode();
+        settle();
         let avatar = view.msg_avatars_map.borrow()[&7][0].clone();
         assert_eq!(view.msg_avatars_map.borrow()[&7].len(), 1);
-        for offset in [0., adjustment.page_size()] {
-            adjustment.set_value(offset);
-            settle();
-            let bounds = avatar.compute_bounds(&view.messages_scroll).unwrap();
-            assert_eq!(bounds.width() as i32, MESSAGE_AVATAR_SIZE);
-            assert!(
-                (bounds.y() + bounds.height() - adjustment.page_size() as f32).abs() < 2.,
-                "{bounds:?} vs {}",
-                adjustment.page_size()
-            );
-        }
+        adjustment.set_value(0.);
+        settle();
+        let bounds = avatar.compute_bounds(&view.messages_container).unwrap();
+        let first = view.msg_widgets.borrow()[&1]
+            .check_btn
+            .parent()
+            .unwrap()
+            .compute_bounds(&view.messages_container)
+            .unwrap();
+        assert_eq!(bounds.width() as i32, MESSAGE_AVATAR_SIZE);
+        assert!((bounds.y() - first.y()).abs() < 2.);
         assert!(avatar.custom_image().is_none());
         let button = avatar.parent().unwrap().downcast::<gtk::Button>().unwrap();
         button.emit_clicked();
@@ -2951,15 +3190,102 @@ mod avatar_tests {
         view.populate_messages_list(&rows, true, Some(12));
         settle();
         assert_eq!(view.msg_avatars_map.borrow()[&7].len(), 2);
-        window.destroy();
-    }
+        window.set_default_size(360, 294);
+        for _ in 0..10 {
+            settle();
+            if view.widget.is_collapsed() {
+                break;
+            }
+        }
+        assert!(view.widget.is_collapsed());
+        let compact_row = view.msg_widgets.borrow()[&2].check_btn.parent().unwrap();
+        assert!(compact_row.width() <= view.messages_scroll.width());
+        assert_eq!(view.messages_scroll.hadjustment().value(), 0.);
+        assert!(view.widget.shows_content());
+        view.msg_search_btn.set_active(true);
+        view.msg_search_entry.set_text("Тест");
+        view.set_search_results(7, "Тест".into(), vec![rows[1].clone()]);
+        assert_eq!(
+            view.content_stack.visible_child_name().as_deref(),
+            Some("search")
+        );
+        let result = view.search_results_list.row_at_index(0).unwrap();
+        assert!(result.is_activatable());
+        adw::prelude::ActionRowExt::activate(&result.downcast::<adw::ActionRow>().unwrap());
+        assert!(!view.msg_search_btn.is_active());
+        view.set_search_results(7, "Тест".into(), vec![rows[1].clone()]);
+        assert_eq!(
+            view.content_stack.visible_child_name().as_deref(),
+            Some("messages")
+        );
 
-    #[test]
-    fn long_run_stays_inside_both_viewport_and_run() {
-        assert_eq!(avatar_top(900, 300), 300 - MESSAGE_AVATAR_SIZE);
-        assert_eq!(avatar_top(900, 1000), 900 - MESSAGE_AVATAR_SIZE);
-        assert_eq!(avatar_top(900, 10), 0);
-        assert_eq!(avatar_top(60, -20), 0);
+        let sent: Vec<_> = (1..=2)
+            .map(|id| MessageInfo {
+                id,
+                outgoing: true,
+                status: MessageStatus::Sent,
+                ..incoming(8)
+            })
+            .collect();
+        view.current_messages_cache.replace(sent.clone());
+        view.populate_messages_list(&sent, false, None);
+        let reader = ReaderInfo {
+            user_id: 7,
+            name: "Аня".into(),
+            avatar_path: None,
+        };
+        let visible = |id| {
+            view.msg_widgets.borrow()[&id]
+                .readers_btn
+                .as_ref()
+                .unwrap()
+                .get_visible()
+        };
+        let status = |id| {
+            let widgets = view.msg_widgets.borrow();
+            let (mark, caption) = widgets[&id].receipt.as_ref().unwrap();
+            (mark.text().to_string(), caption.get_visible())
+        };
+        assert_eq!(status(1), ("✓".into(), false));
+        view.on_outbox_read(7, 1, vec![reader.clone()]);
+        assert_eq!(status(1), ("✓✓".into(), true));
+        assert_eq!(status(2), ("✓".into(), false));
+        assert!(visible(1) && !visible(2));
+        view.on_outbox_read(7, 2, vec![reader.clone()]);
+        assert!(!visible(1) && visible(2));
+        assert_eq!(status(1), ("✓✓".into(), false));
+        assert_eq!(status(2), ("✓✓".into(), true));
+        view.on_message_readers(
+            7,
+            1,
+            false,
+            Some(vec![
+                reader,
+                ReaderInfo {
+                    user_id: 9,
+                    name: "Борис".into(),
+                    avatar_path: None,
+                },
+            ]),
+        );
+        assert!(visible(1) && visible(2));
+
+        // Telegram can confirm a group's read position without naming readers.
+        view.current_is_group.replace(true);
+        view.current_messages_cache.replace(sent.clone());
+        view.populate_messages_list(&sent, true, None);
+        view.on_outbox_read(7, 1, Vec::new());
+        assert_eq!(status(1), ("✓✓".into(), true));
+        assert_eq!(status(2), ("✓".into(), false));
+        assert!(!visible(1) && !visible(2));
+        let widgets = view.msg_widgets.borrow();
+        let (_, caption) = widgets[&1].receipt.as_ref().unwrap();
+        assert_eq!(caption.text().as_str(), "Прочитал хотя бы один участник");
+        drop(widgets);
+        view.widget.set_show_content(false);
+        settle();
+        assert!(!view.widget.shows_content());
+        window.destroy();
     }
 
     #[test]

@@ -51,6 +51,14 @@ fn load_app_css() {
             font-weight: bold;
             min-width: 12px;
         }
+        .unread-badge.muted {
+            background-color: alpha(currentColor, 0.12);
+            color: inherit;
+        }
+        entry.composer {
+            border-radius: 18px;
+            padding: 4px 12px;
+        }
         .folder-badge-mini {
             padding: 1px 5px;
             font-size: 0.72em;
@@ -64,18 +72,31 @@ fn load_app_css() {
         .sender-name-accent {
             color: @accent_color;
             font-weight: 700;
-            font-size: 0.88em;
+            font-size: 0.94em;
         }
-        .msg-time-label {
-            color: alpha(currentColor, 0.55);
-            font-size: 0.75em;
+        .message-actions button {
+            min-width: 26px;
+            min-height: 26px;
+            padding: 1px;
+        }
+        .quick-actions button { opacity: 0; }
+        .message-content:hover .message-actions button,
+        .message-content:focus-within .message-actions button { opacity: 1; }
+        .message-highlight {
+            background-color: alpha(@accent_bg_color, 0.18);
+            border-radius: 8px;
         }
         .status-failed {
             color: @error_color;
             font-weight: bold;
         }
-        .readers-strip-btn {
-            padding: 2px 4px;
+        .receipt-avatar {
+            border-radius: 50%;
+            box-shadow: 0 0 0 1px @window_bg_color;
+        }
+        button.readers-strip-btn {
+            padding: 1px 2px;
+            border-radius: 10px;
             min-height: 0;
             min-width: 0;
         }
@@ -135,6 +156,22 @@ fn load_app_css() {
     }
 }
 
+fn adaptive_chat_layout(split: &adw::NavigationSplitView) -> adw::BreakpointBin {
+    let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        720.0,
+        adw::LengthUnit::Sp,
+    ));
+    compact.add_setter(split, "collapsed", Some(&true.to_value()));
+    let chat_layout = adw::BreakpointBin::builder()
+        .child(split)
+        .width_request(360)
+        .height_request(294)
+        .build();
+    chat_layout.add_breakpoint(compact);
+    chat_layout
+}
+
 pub fn build_ui(
     app: &adw::Application,
     cmd_tx: UnboundedSender<TgCommand>,
@@ -142,14 +179,17 @@ pub fn build_ui(
     settings: AppSettings,
 ) {
     load_app_css();
+    app.set_accels_for_action("win.preferences", &["<Control>comma"]);
+    app.set_accels_for_action("win.shortcuts", &["<Control>question"]);
+    app.set_accels_for_action("win.find", &["<Control>f"]);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("GnomeGram")
+        .title("Gnomegram")
         .default_width(960)
         .default_height(680)
-        .width_request(720)
-        .height_request(520)
+        .width_request(360)
+        .height_request(294)
         .build();
 
     let toast_overlay = adw::ToastOverlay::new();
@@ -216,7 +256,7 @@ pub fn build_ui(
     let bp_cond = adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
         1050.0,
-        adw::LengthUnit::Px,
+        adw::LengthUnit::Sp,
     );
     let breakpoint = adw::Breakpoint::new(bp_cond);
     {
@@ -227,7 +267,10 @@ pub fn build_ui(
         let chat_view = Rc::clone(&chat_view);
         breakpoint.connect_unapply(move |_| chat_view.set_wide_mode(true));
     }
+    chat_view.set_wide_mode(true);
     window.add_breakpoint(breakpoint);
+
+    let chat_layout = adaptive_chat_layout(&chat_view.widget);
 
     {
         let chat_view = Rc::clone(&chat_view);
@@ -264,9 +307,12 @@ pub fn build_ui(
     network_settings.set_halign(gtk::Align::Center);
     network_settings.connect_clicked(move |_| open_auth_settings());
     connection.set_child(Some(&network_settings));
-    root_stack.add_named(&connection, Some("connecting"));
+    let connection_view = adw::ToolbarView::new();
+    connection_view.add_top_bar(&adw::HeaderBar::new());
+    connection_view.set_content(Some(&connection));
+    root_stack.add_named(&connection_view, Some("connecting"));
     root_stack.add_named(&auth_view.widget, Some("auth"));
-    root_stack.add_named(&chat_view.widget, Some("main"));
+    root_stack.add_named(&chat_layout, Some("main"));
     root_stack.set_visible_child_name("connecting");
 
     toast_overlay.set_child(Some(&root_stack));
@@ -344,7 +390,11 @@ pub fn build_ui(
                     *my_peer_id.borrow_mut() = Some(profile.peer_id);
                     chat_view.set_my_profile(&profile);
                 }
-                TgEvent::ProfileLoading { request, name, in_sidebar } => {
+                TgEvent::ProfileLoading {
+                    request,
+                    name,
+                    in_sidebar,
+                } => {
                     if in_sidebar {
                         chat_view.start_side_profile(request, &name);
                         continue;
@@ -537,6 +587,12 @@ pub fn build_ui(
                 } => {
                     chat_view.on_message_send_failed(peer_id, local_id, error);
                 }
+                TgEvent::MessageReaders {
+                    peer_id,
+                    msg_id,
+                    show,
+                    readers,
+                } => chat_view.on_message_readers(peer_id, msg_id, show, readers),
                 TgEvent::OutboxRead {
                     peer_id,
                     max_id,

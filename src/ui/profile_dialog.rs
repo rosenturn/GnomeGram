@@ -5,8 +5,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::tg::{CommonChatInfo, ProfileInfo, ProfileKind, TgCommand};
 use super::{TextureCache, load_texture_cached};
+use crate::tg::{CommonChatInfo, ProfileInfo, ProfileKind, TgCommand};
 
 pub struct ProfileDialogHandle {
     pub peer_id: i64,
@@ -33,7 +33,11 @@ impl ProfileDialogHandle {
             }));
         }
         if let Some(lbl) = &self.mute_label {
-            lbl.set_label(if is_muted { "Вкл. звук" } else { "Звук" });
+            lbl.set_label(if is_muted {
+                "Вкл. звук"
+            } else {
+                "Звук"
+            });
         }
     }
 
@@ -369,6 +373,7 @@ pub fn build_profile_view(
 
     let name_lbl = gtk::Label::builder()
         .label(&profile.name)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["title-3"])
         .wrap(true)
         .justify(gtk::Justification::Center)
@@ -377,6 +382,9 @@ pub fn build_profile_view(
 
     let status_lbl = gtk::Label::builder()
         .label(&profile.status)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .justify(gtk::Justification::Center)
         .css_classes(["dim-label", "caption"])
         .build();
 
@@ -402,7 +410,7 @@ pub fn build_profile_view(
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
             .homogeneous(true)
-            .margin_top(10)
+            .margin_top(12)
             .build();
 
         if !is_sidebar {
@@ -511,8 +519,8 @@ pub fn build_profile_view(
         .spacing(12)
         .margin_top(4)
         .margin_bottom(24)
-        .margin_start(14)
-        .margin_end(14)
+        .margin_start(16)
+        .margin_end(16)
         .build();
     body.append(&hero_box);
     body.append(&info_group);
@@ -583,8 +591,8 @@ pub fn build_profile_view(
         .css_classes(["boxed-list"])
         .margin_top(12)
         .margin_bottom(20)
-        .margin_start(14)
-        .margin_end(14)
+        .margin_start(16)
+        .margin_end(16)
         .build();
 
     let common_scroll = gtk::ScrolledWindow::builder()

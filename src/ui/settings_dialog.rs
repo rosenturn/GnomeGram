@@ -182,40 +182,42 @@ pub fn show_settings_dialog(
 ) {
     let dialog = adw::Dialog::builder()
         .title("Настройки")
-        .content_width(440)
-        .content_height(if show_chat_settings { 460 } else { 280 })
+        .content_width(480)
+        .content_height(if show_chat_settings { 620 } else { 340 })
         .build();
 
+    let feedback = adw::ToastOverlay::new();
     let current_proxy = settings.borrow().configured_proxy().unwrap_or_default();
 
     let proxy_entry = adw::PasswordEntryRow::builder()
-        .title("SOCKS5 прокси (host:port или socks5://...)")
+        .title("Адрес прокси SOCKS5")
         .text(&current_proxy)
         .build();
 
     let proxy_group = adw::PreferencesGroup::builder()
         .title("Сеть и прокси")
-        .description("Выключите прокси для прямого подключения. Адрес и пароль сохраняются в системном хранилище секретов.")
+        .description("Введите адрес в формате host:port или socks5://host:port. Адрес и пароль сохраняются в системном хранилище секретов.")
         .build();
     proxy_group.add(&proxy_entry);
 
     let save_proxy_btn = gtk::Button::builder()
-        .label("Применить")
+        .label("Применить настройки сети")
         .css_classes(["suggested-action", "pill"])
-        .halign(gtk::Align::End)
-        .margin_top(8)
+        .halign(gtk::Align::Center)
         .build();
 
     let content_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(16)
-        .margin_top(16)
+        .spacing(24)
+        .margin_top(18)
         .margin_bottom(20)
         .margin_start(16)
         .margin_end(16)
         .build();
 
-    content_box.append(&proxy_group);
+    let network = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    network.append(&proxy_group);
+    content_box.append(&network);
     let proxy_enabled = adw::SwitchRow::builder()
         .title("Использовать прокси")
         .active(!matches!(settings.borrow().startup_proxy(), Ok(None)))
@@ -225,7 +227,7 @@ pub fn show_settings_dialog(
         toggle.set_active(!entry.text().trim().is_empty());
     });
     proxy_group.add(&proxy_enabled);
-    content_box.append(&save_proxy_btn);
+    network.append(&save_proxy_btn);
 
     if show_chat_settings {
         let chat_group = adw::PreferencesGroup::builder()
@@ -233,13 +235,12 @@ pub fn show_settings_dialog(
             .build();
 
         let unread_switch = adw::SwitchRow::builder()
-            .title("Открывать на непрочитанных сообщениях")
-            .subtitle("Прокручивать к первому непрочитанному сообщению при входе в чат")
+            .title("Переходить к непрочитанным")
+            .subtitle("При открытии чата показывать первое непрочитанное сообщение")
             .active(settings.borrow().start_from_unread)
             .build();
 
-        let layout_model =
-            gtk::StringList::new(&["Слева от списка чатов", "Сверху над списком чатов"]);
+        let layout_model = gtk::StringList::new(&["Слева", "Сверху"]);
         let layout_row = adw::ComboRow::builder()
             .title("Расположение папок")
             .model(&layout_model)
@@ -252,7 +253,13 @@ pub fn show_settings_dialog(
         chat_group.add(&unread_switch);
         chat_group.add(&layout_row);
         content_box.append(&chat_group);
-        add_privacy(&content_box, settings.clone(), cmd_tx.clone(), &dialog);
+        add_privacy(
+            &content_box,
+            settings.clone(),
+            cmd_tx.clone(),
+            &dialog,
+            &feedback,
+        );
 
         {
             let settings = Rc::clone(&settings);
@@ -287,19 +294,23 @@ pub fn show_settings_dialog(
 
     {
         let settings = Rc::clone(&settings);
-        let dialog_clone = dialog.clone();
+        let dialog_clone = dialog.downgrade();
+        let overlay = feedback.downgrade();
         let entry_clone = proxy_entry.clone();
         save_proxy_btn.connect_clicked(move |_| {
+            let Some(overlay) = overlay.upgrade() else {
+                return;
+            };
             let raw = entry_clone.text().trim().to_string();
             if proxy_enabled.is_active() && raw.is_empty() {
-                entry_clone.set_title("Укажите прокси или отключите его");
+                overlay.add_toast(adw::Toast::new("Укажите прокси или отключите его"));
                 return;
             }
             let proxy_url = {
                 let mut st = settings.borrow_mut();
                 if st.configured_proxy().unwrap_or_default() != raw {
                     if privacy::store_proxy(&raw).is_err() {
-                        entry_clone.set_title("Ошибка хранилища секретов");
+                        overlay.add_toast(adw::Toast::new("Ошибка хранилища секретов"));
                         return;
                     }
                     st.saved_proxy = !raw.is_empty();
@@ -307,13 +318,15 @@ pub fn show_settings_dialog(
                 }
                 st.proxy_enabled = proxy_enabled.is_active();
                 if st.save_to(AppSettings::config_path()).is_err() {
-                    entry_clone.set_title("Ошибка сохранения настроек");
+                    overlay.add_toast(adw::Toast::new("Ошибка сохранения настроек"));
                     return;
                 }
                 st.effective_proxy()
             };
             let _ = cmd_tx.send(TgCommand::SetProxy { proxy_url });
-            dialog_clone.close();
+            if let Some(dialog) = dialog_clone.upgrade() {
+                dialog.close();
+            }
         });
     }
 
@@ -325,7 +338,8 @@ pub fn show_settings_dialog(
 
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
-    toolbar.set_content(Some(&scroll));
+    feedback.set_child(Some(&scroll));
+    toolbar.set_content(Some(&feedback));
 
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
@@ -336,6 +350,7 @@ fn add_privacy(
     settings: Rc<RefCell<AppSettings>>,
     tx: UnboundedSender<TgCommand>,
     dialog: &adw::Dialog,
+    feedback: &adw::ToastOverlay,
 ) {
     let group = adw::PreferencesGroup::builder()
         .title("Конфиденциальность и безопасность")
@@ -368,9 +383,13 @@ fn add_privacy(
             row.set_subtitle("Не удалось удалить весь кеш");
         }
     });
-    group.add(&history);
+    let storage = adw::PreferencesGroup::builder()
+        .title("Хранение данных")
+        .build();
+    content.append(&storage);
+    storage.add(&history);
     let days = adw::SpinRow::with_range(1., 365., 1.);
-    days.set_title("Удалять файлы кеша без изменений, дней");
+    days.set_title("Срок хранения кеша, дней");
     days.set_value(settings.borrow().days as f64);
     let st = settings.clone();
     days.connect_value_notify(move |row| {
@@ -379,16 +398,20 @@ fn add_privacy(
         s.save();
         let _ = privacy::prune(false);
     });
-    group.add(&days);
+    storage.add(&days);
     let clear = gtk::Button::with_label("Очистить локальный кеш");
-    clear.connect_clicked(|button| {
-        button.set_label(if privacy::prune(true).is_ok() {
+    let overlay = feedback.downgrade();
+    clear.connect_clicked(move |_| {
+        let Some(overlay) = overlay.upgrade() else {
+            return;
+        };
+        overlay.add_toast(adw::Toast::new(if privacy::prune(true).is_ok() {
             "Кеш очищен"
         } else {
             "Ошибка очистки кеша"
-        })
+        }));
     });
-    group.add(&clear);
+    storage.add(&clear);
 
     let lock=adw::PreferencesGroup::builder().title("Блокировка приложения")
         .description("Ctrl+L или блокировка рабочего стола. Пароль защищает ключ данных. Без пароля восстановить их нельзя. Чтобы отключить защиту, укажите только текущий пароль.").build();
@@ -408,21 +431,25 @@ fn add_privacy(
         lock.add(row);
     }
     lock.add(&apply);
-    apply.connect_clicked(move |btn| {
+    let overlay = feedback.downgrade();
+    apply.connect_clicked(move |_| {
+        let Some(overlay) = overlay.upgrade() else {
+            return;
+        };
         let pass = new.text();
         if pass != repeat.text() || (!pass.is_empty() && pass.chars().count() < 8) {
-            btn.set_label("Проверьте длину и повтор пароля");
+            overlay.add_toast(adw::Toast::new("Проверьте длину и повтор пароля"));
             return;
         }
         if privacy::change_password(&old.text(), &pass).is_err() {
-            btn.set_label("Проверьте пароль и хранилище секретов");
+            overlay.add_toast(adw::Toast::new("Проверьте пароль и хранилище секретов"));
             return;
         }
         for row in [&old, &new, &repeat] {
             row.set_text("");
         }
         old.set_visible(privacy::protected());
-        btn.set_label("Пароль изменён");
+        overlay.add_toast(adw::Toast::new("Пароль изменён"));
     });
     let idle = adw::SpinRow::with_range(1., 60., 1.);
     idle.set_title("Блокировка без активности, мин");

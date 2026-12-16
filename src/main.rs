@@ -109,6 +109,9 @@ fn show_storage_error(app: &adw::Application) {
             "Проверьте системное хранилище секретов и права на файлы. Подключение не выполнялось.",
         )
         .build();
-    window.set_content(Some(&page));
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&page));
+    window.set_content(Some(&view));
     window.present();
 }

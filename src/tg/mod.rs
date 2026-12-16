@@ -85,6 +85,11 @@ pub enum TgCommand {
         password: String,
     },
     LoadDialogs,
+    LoadReaders {
+        peer_id: i64,
+        msg_id: i32,
+        show: bool,
+    },
     LoadMessages {
         peer_id: i64,
         force: bool,
@@ -354,6 +359,12 @@ pub enum TgEvent {
         local_id: i32,
         error: String,
     },
+    MessageReaders {
+        peer_id: i64,
+        msg_id: i32,
+        show: bool,
+        readers: Option<Vec<ReaderInfo>>,
+    },
     OutboxRead {
         peer_id: i64,
         max_id: i32,
@@ -396,7 +407,7 @@ fn tl_peer_bare_id(peer: &tl::enums::Peer) -> i64 {
 fn resolve_readers_for_peer(
     peer_id: i64,
     known_peers: &HashMap<i64, Peer>,
-    group_readers: &HashMap<i64, Vec<ReaderInfo>>,
+
     cache_dir: &PathBuf,
 ) -> Vec<ReaderInfo> {
     if let Some(peer) = known_peers.get(&peer_id) {
@@ -413,7 +424,7 @@ fn resolve_readers_for_peer(
             }];
         }
     }
-    group_readers.get(&peer_id).cloned().unwrap_or_default()
+    Vec::new()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,7 +434,7 @@ fn spawn_updates_loop(
     ev_tx: async_channel::Sender<TgEvent>,
     peers: Arc<Mutex<HashMap<i64, PeerEntry>>>,
     known_peers: Arc<Mutex<HashMap<i64, Peer>>>,
-    group_readers_map: Arc<Mutex<HashMap<i64, Vec<ReaderInfo>>>>,
+
     read_outbox_map: Arc<Mutex<HashMap<i64, (i32, Vec<ReaderInfo>)>>>,
     messages_cache: Arc<Mutex<HashMap<i64, CachedChat>>>,
     in_flight_avatars: Arc<Mutex<HashSet<i64>>>,
@@ -466,28 +477,6 @@ fn spawn_updates_loop(
 
                     if let (Some(s_peer), Some(sid)) = (&sender_peer, sender_id) {
                         known_peers.lock().await.insert(sid, (*s_peer).clone());
-                        if peers
-                            .lock()
-                            .await
-                            .get(&peer_id)
-                            .map(|(_, g, _)| *g)
-                            .unwrap_or(false)
-                        {
-                            let s_name = s_peer.name().unwrap_or("Участник").to_string();
-                            let s_avatar = peer_photo_info(s_peer).and_then(|(photo_id, _)| {
-                                let p = avatar_cache_dir.join(format!("{sid}_{photo_id}.jpg"));
-                                p.exists().then_some(p)
-                            });
-                            let mut gr = group_readers_map.lock().await;
-                            let list = gr.entry(peer_id).or_default();
-                            if !list.iter().any(|r| r.user_id == sid) {
-                                list.push(ReaderInfo {
-                                    user_id: sid,
-                                    name: s_name,
-                                    avatar_path: s_avatar,
-                                });
-                            }
-                        }
                     }
 
                     let is_group = peers
@@ -637,8 +626,8 @@ fn spawn_updates_loop(
                     if let Some((peer_id, max_id)) = read_pair {
                         let readers = {
                             let kp = known_peers.lock().await;
-                            let gr = group_readers_map.lock().await;
-                            resolve_readers_for_peer(peer_id, &kp, &gr, &avatar_cache_dir)
+
+                            resolve_readers_for_peer(peer_id, &kp, &avatar_cache_dir)
                         };
                         read_outbox_map
                             .lock()
@@ -811,7 +800,9 @@ async fn network_loop(
     tokio::task::spawn_blocking(move || {
         let mut pending_folders = None;
         while let Ok(event) = events.recv_blocking() {
-            if history.is_none() && let TgEvent::FoldersLoaded(folders) = &event {
+            if history.is_none()
+                && let TgEvent::FoldersLoaded(folders) = &event
+            {
                 pending_folders = Some(TgEvent::FoldersLoaded(folders.clone()));
             }
             if let TgEvent::MyProfileLoaded(profile) = &event {
@@ -857,8 +848,7 @@ async fn network_loop(
 
     let peers: Arc<Mutex<HashMap<i64, PeerEntry>>> = Arc::new(Mutex::new(HashMap::new()));
     let known_peers: Arc<Mutex<HashMap<i64, Peer>>> = Arc::new(Mutex::new(HashMap::new()));
-    let group_readers_map: Arc<Mutex<HashMap<i64, Vec<ReaderInfo>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+
     let read_outbox_map: Arc<Mutex<HashMap<i64, (i32, Vec<ReaderInfo>)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let messages_cache: Arc<Mutex<HashMap<i64, CachedChat>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -874,7 +864,6 @@ async fn network_loop(
                     ev_tx.clone(),
                     Arc::clone(&peers),
                     Arc::clone(&known_peers),
-                    Arc::clone(&group_readers_map),
                     Arc::clone(&read_outbox_map),
                     Arc::clone(&messages_cache),
                     Arc::clone(&in_flight_avatars),
@@ -951,7 +940,6 @@ async fn network_loop(
                                 ev_tx.clone(),
                                 Arc::clone(&peers),
                                 Arc::clone(&known_peers),
-                                Arc::clone(&group_readers_map),
                                 Arc::clone(&read_outbox_map),
                                 Arc::clone(&messages_cache),
                                 Arc::clone(&in_flight_avatars),
@@ -1011,7 +999,6 @@ async fn network_loop(
                                 ev_tx.clone(),
                                 Arc::clone(&peers),
                                 Arc::clone(&known_peers),
-                                Arc::clone(&group_readers_map),
                                 Arc::clone(&read_outbox_map),
                                 Arc::clone(&messages_cache),
                                 Arc::clone(&in_flight_avatars),
@@ -1056,7 +1043,6 @@ async fn network_loop(
                                 ev_tx.clone(),
                                 Arc::clone(&peers),
                                 Arc::clone(&known_peers),
-                                Arc::clone(&group_readers_map),
                                 Arc::clone(&read_outbox_map),
                                 Arc::clone(&messages_cache),
                                 Arc::clone(&in_flight_avatars),
@@ -1199,7 +1185,8 @@ async fn network_loop(
                         }
                     }
 
-                    let initial_readers = if is_user && read_outbox_max_id > 0 {
+                    let initial_readers = if is_user && !is_saved_messages && read_outbox_max_id > 0
+                    {
                         vec![ReaderInfo {
                             user_id: peer_id,
                             name: title.clone(),
@@ -1277,37 +1264,24 @@ async fn network_loop(
                 let token = Arc::new(id);
                 *slot = Arc::downgrade(&token);
                 let request = slot.clone();
-                let _ = ev_tx.send(TgEvent::ProfileLoading {
-                    request: token,
-                    name: peer.name().unwrap_or("Без имени").to_string(),
-                    in_sidebar,
-                }).await;
+                let _ = ev_tx
+                    .send(TgEvent::ProfileLoading {
+                        request: token,
+                        name: peer.name().unwrap_or("Без имени").to_string(),
+                        in_sidebar,
+                    })
+                    .await;
 
                 let is_self = peer_id.is_none() || peer.id().bare_id() == my_id;
                 let dl_client = client.clone();
                 let dl_tx = ev_tx.clone();
                 let cache_dir = avatar_cache_dir.clone();
                 let in_flight = Arc::clone(&in_flight_avatars);
-                let gr_map = Arc::clone(&group_readers_map);
 
                 tokio::spawn(async move {
                     let (profile, avatars_to_fetch) =
                         build_profile_info(&dl_client, &peer, is_self, true, &cache_dir).await;
-                    if !profile.members.is_empty() {
-                        let readers: Vec<ReaderInfo> = profile
-                            .members
-                            .iter()
-                            .filter(|m| Some(m.user_id) != my_id)
-                            .map(|m| ReaderInfo {
-                                user_id: m.user_id,
-                                name: m.name.clone(),
-                                avatar_path: m.avatar_path.clone(),
-                            })
-                            .collect();
-                        if !readers.is_empty() {
-                            gr_map.lock().await.insert(profile.peer_id, readers);
-                        }
-                    }
+
                     let _ = dl_tx
                         .send(TgEvent::ProfileLoaded {
                             request,
@@ -1464,6 +1438,57 @@ async fn network_loop(
                 }));
             }
 
+            TgCommand::LoadReaders {
+                peer_id,
+                msg_id,
+                show,
+            } => {
+                let peer = peers.lock().await.get(&peer_id).copied();
+                let client = client.clone();
+                let tx = ev_tx.clone();
+                let known = known_peers.clone();
+                let dir = avatar_cache_dir.clone();
+                tokio::spawn(async move {
+                    let readers = async {
+                        let (peer, true, _) = peer? else { return None };
+                        let req = tl::functions::messages::GetMessageReadParticipants {
+                            peer: peer.into(),
+                            msg_id,
+                        };
+                        let dates = timeout(Duration::from_secs(8), client.invoke(&req))
+                            .await
+                            .ok()?
+                            .ok()?;
+                        let peers = known.lock().await;
+                        let mut list = Vec::new();
+                        for tl::enums::ReadParticipantDate::Date(date) in dates {
+                            let id = date.user_id;
+                            if Some(id) == my_id {
+                                continue;
+                            }
+                            let info = resolve_readers_for_peer(id, &peers, &dir)
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| ReaderInfo {
+                                    user_id: id,
+                                    name: format!("Пользователь {id}"),
+                                    avatar_path: None,
+                                });
+                            list.push(info);
+                        }
+                        Some(list)
+                    }
+                    .await;
+                    let _ = tx
+                        .send(TgEvent::MessageReaders {
+                            peer_id,
+                            msg_id,
+                            show,
+                            readers,
+                        })
+                        .await;
+                });
+            }
             TgCommand::LoadMessages {
                 peer_id,
                 force,
@@ -1533,25 +1558,19 @@ async fn network_loop(
                     PAGE_SIZE
                 };
 
-                let (read_outbox_max_id, mut outbox_readers) = read_outbox_map
+                let (read_outbox_max_id, outbox_readers) = read_outbox_map
                     .lock()
                     .await
                     .get(&peer_id)
                     .cloned()
                     .unwrap_or((0, Vec::new()));
 
-                if outbox_readers.is_empty() && is_group {
-                    if let Some(gr) = group_readers_map.lock().await.get(&peer_id) {
-                        outbox_readers = gr.clone();
-                    }
-                }
-
                 let dl_client = client.clone();
                 let dl_tx = ev_tx.clone();
                 let cache = Arc::clone(&messages_cache);
                 let in_flight = Arc::clone(&in_flight_avatars);
                 let known = Arc::clone(&known_peers);
-                let gr_map = Arc::clone(&group_readers_map);
+
                 let cache_dir = avatar_cache_dir.clone();
 
                 active_load_task = Some(tokio::spawn(async move {
@@ -1570,27 +1589,6 @@ async fn network_loop(
                     .await
                     {
                         Ok((mut messages, sender_avatars_to_fetch, has_more)) => {
-                            if is_group {
-                                let mut gr = gr_map.lock().await;
-                                let entry = gr.entry(peer_id).or_default();
-                                for m in &messages {
-                                    if !m.outgoing {
-                                        if let Some(sid) = m.sender_id {
-                                            if !entry.iter().any(|r| r.user_id == sid) {
-                                                entry.push(ReaderInfo {
-                                                    user_id: sid,
-                                                    name: m.sender.clone(),
-                                                    avatar_path: m.sender_avatar_path.clone(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                                if outbox_readers.is_empty() && !entry.is_empty() {
-                                    outbox_readers = entry.clone();
-                                }
-                            }
-
                             if !outbox_readers.is_empty() {
                                 for m in &mut messages {
                                     if m.status == MessageStatus::Read && m.readers.is_empty() {
