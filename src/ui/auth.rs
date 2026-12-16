@@ -58,6 +58,15 @@ impl AuthView {
             .margin_top(16)
             .build();
 
+        for entry in [&auth_entry, password_entry.upcast_ref::<adw::EntryRow>()] {
+            let button = auth_btn.downgrade();
+            entry.connect_entry_activated(move |_| {
+                if let Some(button) = button.upgrade().filter(|btn| btn.is_sensitive()) {
+                    button.emit_clicked();
+                }
+            });
+        }
+
         let auth_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .valign(gtk::Align::Center)
@@ -84,7 +93,7 @@ impl AuthView {
             auth_btn.connect_clicked(move |btn| {
                 let current_step = *step.borrow();
                 let val = match current_step {
-                    AuthStep::Password => password_entry.text().trim().to_string(),
+                    AuthStep::Password => password_entry.text().to_string(),
                     _ => auth_entry.text().trim().to_string(),
                 };
                 if val.is_empty() {
@@ -99,7 +108,7 @@ impl AuthView {
                         let _ = cmd_tx.send(TgCommand::SubmitCode { code: val });
                     }
                     AuthStep::Password => {
-                        password_entry.set_text(""); // <-- вставить сюда
+                        password_entry.set_text("");
                         let _ = cmd_tx.send(TgCommand::SubmitPassword { password: val });
                     }
                 }

@@ -1,4 +1,7 @@
+use gtk::glib;
 mod helpers;
+mod history;
+pub use history::History;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -12,8 +15,11 @@ use grammers_client::tl;
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError};
 use grammers_session::storages::SqliteSession;
-use grammers_session::types::PeerRef;
 use grammers_session::updates::UpdatesLike;
+use grammers_session::{
+    Session,
+    types::{PeerId, PeerRef},
+};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 use tokio::task::JoinHandle;
@@ -65,10 +71,19 @@ pub fn local_day_key(ts: i64) -> Option<(i32, i32, i32)> {
 
 #[derive(Debug)]
 pub enum TgCommand {
-    SetProxy { proxy_url: Option<String> },
-    RequestCode { phone: String },
-    SubmitCode { code: String },
-    SubmitPassword { password: String },
+    Logout,
+    SetProxy {
+        proxy_url: Option<String>,
+    },
+    RequestCode {
+        phone: String,
+    },
+    SubmitCode {
+        code: String,
+    },
+    SubmitPassword {
+        password: String,
+    },
     LoadDialogs,
     LoadMessages {
         peer_id: i64,
@@ -77,19 +92,38 @@ pub enum TgCommand {
         read_inbox_max_id: i32,
         start_from_unread: bool,
     },
-    LoadOlderMessages { peer_id: i64, offset_id: i32 },
-    LoadProfile { peer_id: Option<i64>, in_sidebar: bool },
-    LoadCommonChats { peer_id: i64 },
-    ToggleMute { peer_id: i64, mute: bool },
-    MarkAsRead { peer_id: i64 },
-    SearchChatMessages { peer_id: i64, query: String },
+    LoadOlderMessages {
+        peer_id: i64,
+        offset_id: i32,
+    },
+    LoadProfile {
+        peer_id: Option<i64>,
+        in_sidebar: bool,
+    },
+    LoadCommonChats {
+        peer_id: i64,
+    },
+    ToggleMute {
+        peer_id: i64,
+        mute: bool,
+    },
+    MarkAsRead {
+        peer_id: i64,
+    },
+    SearchChatMessages {
+        peer_id: i64,
+        query: String,
+    },
     SendMessage {
         peer_id: i64,
         local_id: i32,
         text: String,
         reply_to_id: Option<i32>,
     },
-    DeleteMessages { peer_id: i64, msg_ids: Vec<i32> },
+    DeleteMessages {
+        peer_id: i64,
+        msg_ids: Vec<i32>,
+    },
     ForwardMessages {
         from_peer_id: i64,
         to_peer_id: i64,
@@ -97,7 +131,7 @@ pub enum TgCommand {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, glib::Variant)]
 pub struct DialogInfo {
     pub peer_id: i64,
     pub title: String,
@@ -118,7 +152,7 @@ pub struct DialogInfo {
     pub avatar_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, glib::Variant)]
 pub struct ChatFolderInfo {
     pub id: i32,
     pub title: String,
@@ -132,8 +166,8 @@ pub struct ChatFolderInfo {
     pub exclude_muted: bool,
     pub exclude_read: bool,
     pub exclude_archived: bool,
-    pub include_peer_ids: HashSet<i64>,
-    pub exclude_peer_ids: HashSet<i64>,
+    pub include_peer_ids: Vec<i64>,
+    pub exclude_peer_ids: Vec<i64>,
 }
 
 impl ChatFolderInfo {
@@ -141,10 +175,10 @@ impl ChatFolderInfo {
         if self.is_all {
             return !d.is_archived;
         }
-        if self.exclude_peer_ids.contains(&d.peer_id) {
+        if self.exclude_peer_ids.binary_search(&d.peer_id).is_ok() {
             return false;
         }
-        if self.include_peer_ids.contains(&d.peer_id) {
+        if self.include_peer_ids.binary_search(&d.peer_id).is_ok() {
             return true;
         }
         if self.exclude_muted && d.is_muted {
@@ -161,7 +195,7 @@ impl ChatFolderInfo {
             || (d.is_user && !d.is_bot && d.is_contact && self.contacts)
             || (d.is_user && !d.is_bot && !d.is_contact && self.non_contacts)
             || (d.is_group && self.groups)
-            || (d.is_channel && self.broadcasts)
+            || (d.is_channel && !d.is_group && self.broadcasts)
     }
 }
 
@@ -180,7 +214,7 @@ pub struct GroupMemberInfo {
     pub avatar_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, glib::Variant)]
 pub struct ReaderInfo {
     pub user_id: i64,
     pub name: String,
@@ -194,7 +228,7 @@ pub enum ProfileKind {
     Channel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, glib::Variant)]
 pub enum MessageStatus {
     None,
     Sending,
@@ -203,8 +237,9 @@ pub enum MessageStatus {
     Failed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, glib::Variant)]
 pub struct MessageInfo {
+    pub expires_at: Option<i64>,
     pub id: i32,
     pub sender_id: Option<i64>,
     pub sender: String,
@@ -239,23 +274,51 @@ pub struct ProfileInfo {
 
 #[derive(Debug)]
 pub enum TgEvent {
+    LoggedOut,
+    Edited {
+        peer_id: i64,
+        id: i32,
+        text: String,
+    },
+    Removed {
+        channel: Option<i64>,
+        ids: Vec<i32>,
+    },
+    CachedDialogs(History, Vec<DialogInfo>),
+    ConnectionFailed {
+        proxy: bool,
+    },
     NeedPhone,
     NeedCode,
-    NeedPassword { hint: String },
+    NeedPassword {
+        hint: String,
+    },
     Authorized,
     MyProfileLoaded(ProfileInfo),
+    ProfileLoading {
+        request: Arc<i64>,
+        name: String,
+        in_sidebar: bool,
+    },
     ProfileLoaded {
+        request: std::sync::Weak<i64>,
         profile: ProfileInfo,
         in_sidebar: bool,
     },
-    MuteUpdated { peer_id: i64, is_muted: bool },
+    MuteUpdated {
+        peer_id: i64,
+        is_muted: bool,
+    },
     CommonChatsLoaded {
         peer_id: i64,
         chats: Vec<CommonChatInfo>,
     },
     FoldersLoaded(Vec<ChatFolderInfo>),
     DialogsLoaded(Vec<DialogInfo>),
-    AvatarLoaded { peer_id: i64, path: PathBuf },
+    AvatarLoaded {
+        peer_id: i64,
+        path: PathBuf,
+    },
     MessagesLoaded {
         peer_id: i64,
         is_group: bool,
@@ -307,6 +370,21 @@ pub enum TgEvent {
 type PeerEntry = (PeerRef, bool, bool);
 type CachedChat = (Instant, bool, bool, bool, Vec<MessageInfo>);
 
+async fn cached_reply_preview(
+    cache: &Mutex<HashMap<i64, CachedChat>>,
+    peer_id: i64,
+    reply_to_id: Option<i32>,
+) -> Option<String> {
+    let id = reply_to_id?;
+    let chats = cache.lock().await;
+    let (_, _, _, _, messages) = chats.get(&peer_id)?;
+    let message = messages.iter().find(|m| m.id == id)?;
+    Some(crate::message_text::reply_preview(
+        &message.sender,
+        &message.text,
+    ))
+}
+
 fn tl_peer_bare_id(peer: &tl::enums::Peer) -> i64 {
     match peer {
         tl::enums::Peer::User(u) => u.user_id,
@@ -352,15 +430,26 @@ fn spawn_updates_loop(
     avatar_cache_dir: PathBuf,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut stream = match client.stream_updates(updates_rx, Default::default()).await {
+        let mut stream = match client
+            .stream_updates(
+                updates_rx,
+                grammers_client::sender::UpdatesConfiguration { catch_up: true },
+            )
+            .await
+        {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!("[tg] Не удалось запустить поток обновлений: {e}");
+            Err(_) => {
+                eprintln!("Не удалось запустить поток обновлений");
                 return;
             }
         };
 
-        while let Ok(update) = stream.next().await {
+        let mut sync = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            let update = tokio::select! {
+                next=stream.next()=>match next{Ok(event)=>event,Err(_)=>break},
+                _=sync.tick()=>{let _=stream.sync_update_state().await; continue}
+            };
             match update {
                 Update::NewMessage(msg) => {
                     let Some(peer_id) = msg.peer_id().bare_id() else {
@@ -369,7 +458,11 @@ fn spawn_updates_loop(
 
                     let outgoing = msg.outgoing();
                     let sender_peer = if outgoing { None } else { msg.sender() };
-                    let sender_id = sender_peer.as_ref().and_then(|s| s.id().bare_id());
+                    let sender_id = if outgoing {
+                        None
+                    } else {
+                        msg.sender_id().and_then(|id| id.bare_id())
+                    };
 
                     if let (Some(s_peer), Some(sid)) = (&sender_peer, sender_id) {
                         known_peers.lock().await.insert(sid, (*s_peer).clone());
@@ -425,38 +518,35 @@ fn spawn_updates_loop(
                             .unwrap_or_else(|| chat_title.clone())
                     };
 
-                    let text = if msg.text().is_empty() {
-                        "[Медиа / вложение]".to_string()
-                    } else {
-                        msg.text().to_string()
-                    };
+                    let text = crate::message_text::display_text(msg.text()).to_owned();
 
                     let timestamp_secs = msg.date().as_second();
                     let timestamp = format_unix_hhmm(timestamp_secs);
 
                     let mut sender_avatar_path = None;
-                    if is_group && !outgoing {
-                        if let (Some(s_peer), Some(sid)) = (&sender_peer, sender_id) {
-                            if let Some((photo_id, dc_id)) = peer_photo_info(s_peer) {
-                                let path = avatar_cache_dir.join(format!("{sid}_{photo_id}.jpg"));
-                                if path.exists() {
-                                    sender_avatar_path = Some(path);
-                                } else if let Ok(Some(s_ref)) = s_peer.to_ref().await {
-                                    spawn_avatar_downloads(
-                                        client.clone(),
-                                        ev_tx.clone(),
-                                        Arc::clone(&in_flight_avatars),
-                                        vec![(sid, s_ref, photo_id, dc_id, path)],
-                                    );
-                                }
-                            }
+                    if let (Some(peer), Some(sid)) = (sender_peer, sender_id)
+                        && let Some((photo_id, dc_id, path)) =
+                            helpers::sender_photo_path(peer, &avatar_cache_dir)
+                    {
+                        if !path.exists()
+                            && let Some(reference) = helpers::avatar_peer(peer, &msg).await
+                        {
+                            spawn_avatar_downloads(
+                                client.clone(),
+                                ev_tx.clone(),
+                                Arc::clone(&in_flight_avatars),
+                                vec![(sid, reference, photo_id, dc_id, path.clone())],
+                            );
                         }
+                        sender_avatar_path = Some(path);
                     }
 
                     let (status, readers) = if outgoing {
                         let maybe_read = read_outbox_map.lock().await.get(&peer_id).cloned();
                         match maybe_read {
-                            Some((outbox_max, r_list)) if outbox_max > 0 && msg.id() <= outbox_max => {
+                            Some((outbox_max, r_list))
+                                if outbox_max > 0 && msg.id() <= outbox_max =>
+                            {
                                 (MessageStatus::Read, r_list)
                             }
                             _ => (MessageStatus::Sent, Vec::new()),
@@ -466,22 +556,11 @@ fn spawn_updates_loop(
                     };
 
                     let reply_to_id = msg.reply_to_message_id();
-                    let reply_preview = if let Some(rid) = reply_to_id {
-                        messages_cache
-                            .lock()
-                            .await
-                            .get(&peer_id)
-                            .and_then(|(_, _, _, _, msgs)| msgs.iter().find(|m| m.id == rid))
-                            .map(|m| {
-                                let short: String =
-                                    m.text.replace('\n', " ").chars().take(60).collect();
-                                format!("{}: {}", m.sender, short)
-                            })
-                    } else {
-                        None
-                    };
+                    let reply_preview =
+                        cached_reply_preview(&messages_cache, peer_id, reply_to_id).await;
 
                     let message = MessageInfo {
+                        expires_at: expires_at(&msg),
                         id: msg.id(),
                         sender_id,
                         sender,
@@ -512,6 +591,39 @@ fn spawn_updates_loop(
                             message,
                         })
                         .await;
+                }
+                Update::MessageEdited(msg) => {
+                    let Some(peer_id) = msg.peer_id().bare_id() else {
+                        continue;
+                    };
+                    let id = msg.id();
+                    let text = crate::message_text::display_text(msg.text()).to_owned();
+                    if let Some((_, _, _, _, messages)) =
+                        messages_cache.lock().await.get_mut(&peer_id)
+                    {
+                        revise(messages, &[id], Some(&text));
+                    }
+                    let _ = ev_tx.send(TgEvent::Edited { peer_id, id, text }).await;
+                }
+                Update::MessageDeleted(deletion) => {
+                    let channel = deletion.channel_id();
+                    let ids = deletion.into_messages();
+                    let peers = peers.lock().await;
+                    for (peer_id, (_, _, _, _, messages)) in messages_cache.lock().await.iter_mut()
+                    {
+                        if channel.map_or_else(
+                            || {
+                                peers.get(peer_id).is_some_and(|(p, _, _)| {
+                                    p.id.kind() != grammers_session::types::PeerKind::Channel
+                                })
+                            },
+                            |c| c == *peer_id,
+                        ) {
+                            revise(messages, &ids, None);
+                        }
+                    }
+                    drop(peers);
+                    let _ = ev_tx.send(TgEvent::Removed { channel, ids }).await;
                 }
                 Update::Raw(raw) => {
                     let read_pair = match &raw.raw {
@@ -560,12 +672,102 @@ fn spawn_updates_loop(
     })
 }
 
+fn expires_at(msg: &grammers_client::message::Message) -> Option<i64> {
+    let ttl = match &msg.raw {
+        tl::enums::Message::Message(m) => m.ttl_period,
+        tl::enums::Message::Service(m) => m.ttl_period,
+        _ => None,
+    }?;
+    Some(msg.date().as_second() + i64::from(ttl))
+}
+
+pub fn revise(messages: &mut Vec<MessageInfo>, ids: &[i32], text: Option<&str>) {
+    messages.retain_mut(|m| {
+        if m.reply_to_id.is_some_and(|id| ids.contains(&id)) {
+            m.reply_preview = None;
+        }
+        if !ids.contains(&m.id) {
+            return true;
+        }
+        if let Some(text) = text {
+            m.text = text.to_owned();
+            true
+        } else {
+            false
+        }
+    });
+}
+
 pub async fn run_telegram_worker(
+    api_id: i32,
+    api_hash: String,
+    legacy: PathBuf,
+    avatars: PathBuf,
+    proxy: Result<Option<String>, ()>,
+    commands: UnboundedReceiver<TgCommand>,
+    events: async_channel::Sender<TgEvent>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    use crate::privacy;
+    let Ok(mut db) = privacy::session::Database::start(legacy).await else {
+        let _ = events
+            .send(TgEvent::Error(
+                "Не удалось открыть защищённую сессию. Проверьте хранилище и XDG_RUNTIME_DIR."
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+    let worker = network_loop(
+        api_id,
+        api_hash,
+        db.path.clone(),
+        avatars,
+        proxy,
+        commands,
+        events.clone(),
+    );
+    tokio::pin!(worker);
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    let mut failed = false;
+    let mut prune = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = &mut worker => break,
+            _ = prune.tick() => { let _ = privacy::prune(false); }
+            _ = tick.tick() => {
+                let error = db.path.is_file() && db.save().await.is_err();
+                if error && !failed {
+                    let _ = events.send(TgEvent::Error("Ошибка сохранения защищённой сессии".into())).await;
+                }
+                failed = error;
+            }
+        }
+    }
+    if privacy::LOGGED_OUT.load(std::sync::atomic::Ordering::Relaxed) {
+        let erased = db.erase();
+        let cleared = privacy::prune(true);
+        if erased.is_err() || cleared.is_err() {
+            let _ = events
+                .send(TgEvent::Error(
+                    "Сеанс завершён, но не удалось удалить все локальные файлы".into(),
+                ))
+                .await;
+        } else {
+            let _ = events.send(TgEvent::LoggedOut).await;
+        }
+    } else if db.path.is_file() && db.save().await.is_err() {
+        eprintln!("Ошибка сохранения защищённой сессии");
+    }
+}
+
+async fn network_loop(
     api_id: i32,
     api_hash: String,
     session_path: PathBuf,
     avatar_cache_dir: PathBuf,
-    initial_proxy: Option<String>,
+    initial_proxy: Result<Option<String>, ()>,
     mut cmd_rx: UnboundedReceiver<TgCommand>,
     ev_tx: async_channel::Sender<TgEvent>,
 ) {
@@ -574,24 +776,84 @@ pub async fn run_telegram_worker(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &session_path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
+                let _ =
+                    std::fs::set_permissions(&session_path, std::fs::Permissions::from_mode(0o600));
             }
             Arc::new(s)
         }
-        Err(e) => {
-            let _ = ev_tx
-                .send(TgEvent::Error(format!("Ошибка БД сессии: {e}")))
-                .await;
+        Err(_) => {
+            let _ = ev_tx.send(TgEvent::Error("Ошибка БД сессии".into())).await;
             return;
         }
     };
 
-    let current_proxy = normalize_proxy(initial_proxy);
+    let history_root = avatar_cache_dir.with_file_name("history-v1");
+    let mut history = session
+        .peer(PeerId::self_user())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|me| me.id().bare_id())
+        .map(|id| History::new(&history_root, id));
+    if let Some(cache) = &history {
+        if let Some(folders) = cache.folders() {
+            let _ = ev_tx.send(TgEvent::FoldersLoaded(folders)).await;
+        }
+        let dialogs = cache.dialogs().unwrap_or_default();
+        let _ = ev_tx
+            .send(TgEvent::CachedDialogs(cache.clone(), dialogs))
+            .await;
+    }
+
+    // Keep disk writes ordered without blocking GTK or the network loop.
+    let ui_tx = ev_tx;
+    let (ev_tx, events) = async_channel::unbounded();
+    tokio::task::spawn_blocking(move || {
+        let mut pending_folders = None;
+        while let Ok(event) = events.recv_blocking() {
+            if history.is_none() && let TgEvent::FoldersLoaded(folders) = &event {
+                pending_folders = Some(TgEvent::FoldersLoaded(folders.clone()));
+            }
+            if let TgEvent::MyProfileLoaded(profile) = &event {
+                history = Some(History::new(&history_root, profile.peer_id));
+            }
+            if let Some(cache) = &history {
+                if let Some(folders) = pending_folders.take()
+                    && cache.record(&folders).is_err()
+                {
+                    eprintln!("Ошибка записи кеша папок");
+                }
+                if cache.record(&event).is_err() {
+                    eprintln!("Ошибка записи кеша");
+                }
+            }
+            if matches!(event, TgEvent::NeedPhone) {
+                pending_folders = None;
+                history = None;
+            }
+            if ui_tx.send_blocking(event).is_err() {
+                break;
+            }
+        }
+    });
+
+    // A missing keyring item is not permission to connect directly.
+    let initial_proxy = match initial_proxy {
+        Ok(value) => value,
+        Err(()) => {
+            let _ = ev_tx.send(TgEvent::ConnectionFailed { proxy: true }).await;
+            loop {
+                match cmd_rx.recv().await {
+                    Some(TgCommand::SetProxy { proxy_url }) => break proxy_url,
+                    None => return,
+                    _ => continue,
+                }
+            }
+        }
+    };
+    let using_proxy = initial_proxy.is_some();
     let (mut client, mut runner_task, mut updates_rx) =
-        build_client(&session, api_id, current_proxy.clone());
+        build_client(&session, api_id, normalize_proxy(initial_proxy));
 
     let peers: Arc<Mutex<HashMap<i64, PeerEntry>>> = Arc::new(Mutex::new(HashMap::new()));
     let known_peers: Arc<Mutex<HashMap<i64, Peer>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -599,52 +861,36 @@ pub async fn run_telegram_worker(
         Arc::new(Mutex::new(HashMap::new()));
     let read_outbox_map: Arc<Mutex<HashMap<i64, (i32, Vec<ReaderInfo>)>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let messages_cache: Arc<Mutex<HashMap<i64, CachedChat>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let messages_cache: Arc<Mutex<HashMap<i64, CachedChat>>> = Arc::new(Mutex::new(HashMap::new()));
     let in_flight_avatars: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut updates_task: Option<JoinHandle<()>> = None;
 
-    if current_proxy.is_some() {
-        match timeout(Duration::from_secs(8), client.is_authorized()).await {
-            Ok(Ok(true)) => {
-                if let Some(rx) = updates_rx.take() {
-                    updates_task = Some(spawn_updates_loop(
-                        client.clone(),
-                        rx,
-                        ev_tx.clone(),
-                        Arc::clone(&peers),
-                        Arc::clone(&known_peers),
-                        Arc::clone(&group_readers_map),
-                        Arc::clone(&read_outbox_map),
-                        Arc::clone(&messages_cache),
-                        Arc::clone(&in_flight_avatars),
-                        avatar_cache_dir.clone(),
-                    ));
-                }
-                let _ = ev_tx.send(TgEvent::Authorized).await;
+    match timeout(Duration::from_secs(8), client.is_authorized()).await {
+        Ok(Ok(true)) => {
+            if let Some(rx) = updates_rx.take() {
+                updates_task = Some(spawn_updates_loop(
+                    client.clone(),
+                    rx,
+                    ev_tx.clone(),
+                    Arc::clone(&peers),
+                    Arc::clone(&known_peers),
+                    Arc::clone(&group_readers_map),
+                    Arc::clone(&read_outbox_map),
+                    Arc::clone(&messages_cache),
+                    Arc::clone(&in_flight_avatars),
+                    avatar_cache_dir.clone(),
+                ));
             }
-            Ok(Ok(false)) => {
-                let _ = ev_tx.send(TgEvent::NeedPhone).await;
-            }
-            Ok(Err(e)) => {
-                eprintln!("[tg] Ошибка старта: {e}");
-                let _ = ev_tx
-                    .send(TgEvent::Error(format!("Ошибка подключения: {e}")))
-                    .await;
-                let _ = ev_tx.send(TgEvent::NeedPhone).await;
-            }
-            Err(_) => {
-                eprintln!("[tg] Таймаут стартового подключения");
-                let _ = ev_tx
-                    .send(TgEvent::Error(
-                        "Таймаут подключения. Проверьте настройки SOCKS5.".into(),
-                    ))
-                    .await;
-                let _ = ev_tx.send(TgEvent::NeedPhone).await;
-            }
+            let _ = ev_tx.send(TgEvent::Authorized).await;
         }
-    } else {
-        let _ = ev_tx.send(TgEvent::NeedPhone).await;
+        Ok(Ok(false)) => {
+            let _ = ev_tx.send(TgEvent::NeedPhone).await;
+        }
+        Ok(Err(_)) | Err(_) => {
+            let _ = ev_tx
+                .send(TgEvent::ConnectionFailed { proxy: using_proxy })
+                .await;
+        }
     }
 
     let mut login_token: Option<LoginToken> = None;
@@ -655,8 +901,25 @@ pub async fn run_telegram_worker(
     let mut older_load_task: Option<JoinHandle<()>> = None;
     let mut search_task: Option<JoinHandle<()>> = None;
 
+    // The UI owns each request until its dialog or sidebar closes.
+    let mut profile_requests = [std::sync::Weak::<i64>::new(), std::sync::Weak::new()];
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
+            TgCommand::Logout => {
+                if matches!(
+                    timeout(Duration::from_secs(15), client.sign_out()).await,
+                    Ok(Ok(_))
+                ) {
+                    crate::privacy::LOGGED_OUT.store(true, std::sync::atomic::Ordering::Relaxed);
+                    client.disconnect();
+                    return;
+                }
+                let _ = ev_tx
+                    .send(TgEvent::Error(
+                        "Telegram не подтвердил выход. Проверьте подключение.".into(),
+                    ))
+                    .await;
+            }
             TgCommand::SetProxy { proxy_url } => {
                 if let Some(task) = active_load_task.take() {
                     task.abort();
@@ -671,6 +934,7 @@ pub async fn run_telegram_worker(
                     task.abort();
                 }
                 let normalized = normalize_proxy(proxy_url);
+                let using_proxy = normalized.is_some();
                 runner_task.abort();
                 let (new_client, new_task, new_updates_rx) =
                     build_client(&session, api_id, normalized);
@@ -694,27 +958,14 @@ pub async fn run_telegram_worker(
                                 avatar_cache_dir.clone(),
                             ));
                         }
-                        let _ = ev_tx.send(TgEvent::Info("Прокси применён".into())).await;
                         let _ = ev_tx.send(TgEvent::Authorized).await;
                     }
                     Ok(Ok(false)) => {
-                        let _ = ev_tx
-                            .send(TgEvent::Info(
-                                "Прокси подключён. Введите номер телефона.".into(),
-                            ))
-                            .await;
                         let _ = ev_tx.send(TgEvent::NeedPhone).await;
                     }
-                    Ok(Err(e)) => {
+                    Ok(Err(_)) | Err(_) => {
                         let _ = ev_tx
-                            .send(TgEvent::Error(format!("Ошибка прокси: {e}")))
-                            .await;
-                    }
-                    Err(_) => {
-                        let _ = ev_tx
-                            .send(TgEvent::Error(
-                                "Таймаут: прокси не отвечает или недоступен".into(),
-                            ))
+                            .send(TgEvent::ConnectionFailed { proxy: using_proxy })
                             .await;
                     }
                 }
@@ -828,6 +1079,16 @@ pub async fn run_telegram_worker(
             }
 
             TgCommand::LoadDialogs => {
+                {
+                    let dl_client = client.clone();
+                    let dl_tx = ev_tx.clone();
+                    tokio::spawn(async move {
+                        if let Some(folders) = fetch_dialog_filters(&dl_client).await {
+                            let _ = dl_tx.send(TgEvent::FoldersLoaded(folders)).await;
+                        }
+                    });
+                }
+
                 let mut avatars_to_fetch = Vec::new();
 
                 if my_peer.is_none() {
@@ -849,15 +1110,6 @@ pub async fn run_telegram_worker(
                         }
                         my_peer = Some(me_peer);
                     }
-                }
-
-                {
-                    let dl_client = client.clone();
-                    let dl_tx = ev_tx.clone();
-                    tokio::spawn(async move {
-                        let folders = fetch_dialog_filters(&dl_client).await;
-                        let _ = dl_tx.send(TgEvent::FoldersLoaded(folders)).await;
-                    });
                 }
 
                 let mut dialogs_iter = client.iter_dialogs();
@@ -883,7 +1135,8 @@ pub async fn run_telegram_worker(
                             };
                             (true, contact, bot, false, false)
                         }
-                        Peer::Group(_) | Peer::Community(_) => (false, false, false, true, false),
+                        Peer::Group(_) => (false, false, false, true, false),
+                        Peer::Community(_) => (false, false, false, true, true),
                         Peer::Channel(_) => (false, false, false, false, true),
                     };
                     let can_send = can_send_to_peer(peer);
@@ -896,6 +1149,7 @@ pub async fn run_telegram_worker(
                     let last_message = dialog
                         .last_message
                         .as_ref()
+                        .filter(|m| expires_at(m).is_none())
                         .map(|m| m.text().replace('\n', " "))
                         .unwrap_or_default();
                     let last_message_time = dialog
@@ -932,11 +1186,16 @@ pub async fn run_telegram_worker(
                     if !is_saved_messages {
                         if let Some((photo_id, dc_id)) = peer_photo_info(peer) {
                             let path = avatar_cache_dir.join(format!("{peer_id}_{photo_id}.jpg"));
-                            if path.exists() {
-                                avatar_path = Some(path);
-                            } else if avatars_to_fetch.len() < MAX_INITIAL_AVATAR_FETCH {
-                                avatars_to_fetch.push((peer_id, peer_ref, photo_id, dc_id, path));
+                            if !path.exists() && avatars_to_fetch.len() < MAX_INITIAL_AVATAR_FETCH {
+                                avatars_to_fetch.push((
+                                    peer_id,
+                                    peer_ref.into(),
+                                    photo_id,
+                                    dc_id,
+                                    path.clone(),
+                                ));
                             }
+                            avatar_path = Some(path);
                         }
                     }
 
@@ -1010,6 +1269,20 @@ pub async fn run_telegram_worker(
                     continue;
                 };
 
+                let id = peer.id().bare_id().unwrap_or(0);
+                let slot = &mut profile_requests[usize::from(in_sidebar)];
+                if slot.upgrade().as_deref() == Some(&id) {
+                    continue;
+                }
+                let token = Arc::new(id);
+                *slot = Arc::downgrade(&token);
+                let request = slot.clone();
+                let _ = ev_tx.send(TgEvent::ProfileLoading {
+                    request: token,
+                    name: peer.name().unwrap_or("Без имени").to_string(),
+                    in_sidebar,
+                }).await;
+
                 let is_self = peer_id.is_none() || peer.id().bare_id() == my_id;
                 let dl_client = client.clone();
                 let dl_tx = ev_tx.clone();
@@ -1037,6 +1310,7 @@ pub async fn run_telegram_worker(
                     }
                     let _ = dl_tx
                         .send(TgEvent::ProfileLoaded {
+                            request,
                             profile,
                             in_sidebar,
                         })
@@ -1286,7 +1560,6 @@ pub async fn run_telegram_worker(
                         fetch_messages_batch(
                             &dl_client,
                             peer_ref,
-                            is_group,
                             None,
                             limit,
                             read_outbox_max_id,
@@ -1394,7 +1667,6 @@ pub async fn run_telegram_worker(
                         fetch_messages_batch(
                             &dl_client,
                             peer_ref,
-                            is_group,
                             Some(offset_id),
                             PAGE_SIZE,
                             read_outbox_max_id,
@@ -1483,29 +1755,15 @@ pub async fn run_telegram_worker(
                     continue;
                 }
 
-                let reply_preview = if let Some(rid) = reply_to_id {
-                    messages_cache
-                        .lock()
-                        .await
-                        .get(&peer_id)
-                        .and_then(|(_, _, _, _, msgs)| msgs.iter().find(|m| m.id == rid))
-                        .map(|m| {
-                            let short: String =
-                                m.text.replace('\n', " ").chars().take(60).collect();
-                            format!("{}: {}", m.sender, short)
-                        })
-                } else {
-                    None
-                };
+                let reply_preview =
+                    cached_reply_preview(&messages_cache, peer_id, reply_to_id).await;
 
                 let dl_client = client.clone();
                 let dl_tx = ev_tx.clone();
                 let cache = Arc::clone(&messages_cache);
 
                 tokio::spawn(async move {
-                    let input_msg = InputMessage::new()
-                        .text(text.clone())
-                        .reply_to(reply_to_id);
+                    let input_msg = InputMessage::new().text(text.clone()).reply_to(reply_to_id);
                     match timeout(
                         Duration::from_secs(15),
                         dl_client.send_message(peer_ref, input_msg),
@@ -1515,6 +1773,7 @@ pub async fn run_telegram_worker(
                         Ok(Ok(sent)) => {
                             let ts_secs = sent.date().as_second();
                             let message = MessageInfo {
+                                expires_at: expires_at(&sent),
                                 id: sent.id(),
                                 sender_id: None,
                                 sender: "Вы".to_string(),
@@ -1579,7 +1838,7 @@ pub async fn run_telegram_worker(
                             if let Some((_, _, _, _, cached_msgs)) =
                                 cache.lock().await.get_mut(&peer_id)
                             {
-                                cached_msgs.retain(|m| !msg_ids.contains(&m.id));
+                                revise(cached_msgs, &msg_ids, None);
                             }
                             let _ = dl_tx
                                 .send(TgEvent::MessagesDeleted { peer_id, msg_ids })

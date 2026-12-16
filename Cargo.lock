@@ -793,6 +793,9 @@ dependencies = [
  "gtk4",
  "jiff",
  "libadwaita",
+ "libc",
+ "libsql",
+ "ring",
  "tokio",
 ]
 

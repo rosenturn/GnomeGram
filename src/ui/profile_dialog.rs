@@ -724,24 +724,27 @@ pub fn build_profile_view(
     (nav_view, handle)
 }
 
-pub fn show_profile_dialog(
-    parent: &impl IsA<gtk::Widget>,
+pub fn loading_view(name: &str) -> adw::ToolbarView {
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+
+    let page = adw::StatusPage::builder()
+        .title(gtk::glib::markup_escape_text(name))
+        .description("Загрузка профиля…")
+        .paintable(&adw::SpinnerPaintable::new(Some(&view)))
+        .build();
+    view.set_content(Some(&page));
+    view
+}
+
+pub fn fill_profile_dialog(
+    dialog: &adw::Dialog,
     toast_overlay: &adw::ToastOverlay,
     profile: &ProfileInfo,
     texture_cache: &TextureCache,
     cmd_tx: UnboundedSender<TgCommand>,
     on_open_chat: Rc<dyn Fn(i64, String)>,
 ) -> ProfileDialogHandle {
-    let dialog = adw::Dialog::builder()
-        .title(if profile.is_self {
-            "Мой профиль"
-        } else {
-            "Профиль"
-        })
-        .content_width(400)
-        .content_height(560)
-        .build();
-
     let close_cb: Rc<dyn Fn()> = {
         let dialog = dialog.clone();
         Rc::new(move || {
@@ -760,6 +763,6 @@ pub fn show_profile_dialog(
     );
 
     dialog.set_child(Some(&nav_view));
-    dialog.present(Some(parent));
+
     handle
 }

@@ -1,8 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +21,7 @@ use super::{
 
 const AVATAR_FETCH_DELAY: Duration = Duration::from_millis(60);
 
-pub type AvatarFetchItem = (i64, PeerRef, i64, i32, PathBuf);
+pub type AvatarFetchItem = (i64, tl::enums::InputPeer, i64, i32, PathBuf);
 
 pub fn normalize_proxy(raw: Option<String>) -> Option<String> {
     let s = raw?.trim().to_string();
@@ -36,37 +33,6 @@ pub fn normalize_proxy(raw: Option<String>) -> Option<String> {
     } else {
         Some(format!("socks5://{s}"))
     }
-}
-
-fn redact_proxy(proxy_url: Option<&str>) -> String {
-    let Some(url) = proxy_url else {
-        return "прямое подключение".to_string();
-    };
-    if let Some((scheme, rest)) = url.split_once("://") {
-        if let Some((_, host)) = rest.rsplit_once('@') {
-            return format!("{scheme}://***@{host}");
-        }
-    }
-    url.to_string()
-}
-
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp_path = path.with_extension("tmp");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-
-    let mut file = opts.open(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    #[cfg(unix)]
-    let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
 }
 
 pub fn is_muted_until(mute_until: Option<i32>) -> bool {
@@ -88,7 +54,7 @@ pub fn peer_photo_info(peer: &Peer) -> Option<(i64, i32)> {
         Peer::User(u) => u.photo().map(|p| (p.photo_id, p.dc_id)),
         Peer::Group(g) => g.photo().map(|p| (p.photo_id, p.dc_id)),
         Peer::Channel(c) => c.photo().map(|p| (p.photo_id, p.dc_id)),
-        Peer::Community(_) => None,
+        Peer::Community(c) => c.photo().map(|p| (p.photo_id, p.dc_id)),
     }
 }
 
@@ -114,10 +80,6 @@ pub fn build_client(
     api_id: i32,
     proxy_url: Option<String>,
 ) -> (Client, JoinHandle<()>, Option<Receiver<UpdatesLike>>) {
-    eprintln!(
-        "[tg] Создание клиента: {}",
-        redact_proxy(proxy_url.as_deref())
-    );
     let params = ConnectionParams {
         proxy_url,
         ..Default::default()
@@ -144,6 +106,7 @@ pub fn spawn_avatar_downloads(
     tokio::spawn(async move {
         for (peer_id, peer_ref, photo_id, dc_id, path) in items {
             if path.exists() {
+                let _ = ev_tx.send(TgEvent::AvatarLoaded { peer_id, path }).await;
                 continue;
             }
             {
@@ -159,7 +122,7 @@ pub fn spawn_avatar_downloads(
                 location: tl::enums::InputFileLocation::InputPeerPhotoFileLocation(
                     tl::types::InputPeerPhotoFileLocation {
                         big: false,
-                        peer: peer_ref.into(),
+                        peer: peer_ref,
                         photo_id,
                     },
                 ),
@@ -170,7 +133,7 @@ pub fn spawn_avatar_downloads(
             if let Ok(Ok(tl::enums::upload::File::File(file))) =
                 timeout(Duration::from_secs(10), client.invoke_in_dc(dc_id, &req)).await
             {
-                if write_private_atomic(&path, &file.bytes).is_ok() {
+                if crate::privacy::cache_write(&path, &file.bytes).is_ok() {
                     let _ = ev_tx.send(TgEvent::AvatarLoaded { peer_id, path }).await;
                 }
             }
@@ -206,7 +169,7 @@ fn folder_icon_for(groups: bool, contacts: bool, bots: bool, broadcasts: bool) -
     }
 }
 
-pub async fn fetch_dialog_filters(client: &Client) -> Vec<ChatFolderInfo> {
+pub async fn fetch_dialog_filters(client: &Client) -> Option<Vec<ChatFolderInfo>> {
     let mut folders = vec![ChatFolderInfo {
         id: 0,
         title: "Все чаты".to_string(),
@@ -220,30 +183,30 @@ pub async fn fetch_dialog_filters(client: &Client) -> Vec<ChatFolderInfo> {
         exclude_muted: false,
         exclude_read: false,
         exclude_archived: true,
-        include_peer_ids: HashSet::new(),
-        exclude_peer_ids: HashSet::new(),
+        include_peer_ids: Vec::new(),
+        exclude_peer_ids: Vec::new(),
     }];
 
     let req = tl::functions::messages::GetDialogFilters {};
     let raw_filters = match timeout(Duration::from_secs(10), client.invoke(&req)).await {
         Ok(Ok(tl::enums::messages::DialogFilters::Filters(df))) => df.filters,
-        _ => return folders,
+        _ => return None,
     };
 
     for filter in raw_filters {
         match filter {
             tl::enums::DialogFilter::Filter(f) => {
                 let tl::enums::TextWithEntities::Entities(title_obj) = f.title;
-                let mut include_peer_ids = HashSet::new();
+                let mut include_peer_ids = Vec::new();
                 for p in f.pinned_peers.iter().chain(f.include_peers.iter()) {
                     if let Some(id) = input_peer_bare_id(p) {
-                        include_peer_ids.insert(id);
+                        include_peer_ids.push(id);
                     }
                 }
-                let mut exclude_peer_ids = HashSet::new();
+                let mut exclude_peer_ids = Vec::new();
                 for p in &f.exclude_peers {
                     if let Some(id) = input_peer_bare_id(p) {
-                        exclude_peer_ids.insert(id);
+                        exclude_peer_ids.push(id);
                     }
                 }
 
@@ -267,10 +230,10 @@ pub async fn fetch_dialog_filters(client: &Client) -> Vec<ChatFolderInfo> {
             }
             tl::enums::DialogFilter::Chatlist(f) => {
                 let tl::enums::TextWithEntities::Entities(title_obj) = f.title;
-                let mut include_peer_ids = HashSet::new();
+                let mut include_peer_ids = Vec::new();
                 for p in f.pinned_peers.iter().chain(f.include_peers.iter()) {
                     if let Some(id) = input_peer_bare_id(p) {
-                        include_peer_ids.insert(id);
+                        include_peer_ids.push(id);
                     }
                 }
                 folders.push(ChatFolderInfo {
@@ -287,21 +250,59 @@ pub async fn fetch_dialog_filters(client: &Client) -> Vec<ChatFolderInfo> {
                     exclude_read: false,
                     exclude_archived: false,
                     include_peer_ids,
-                    exclude_peer_ids: HashSet::new(),
+                    exclude_peer_ids: Vec::new(),
                 });
             }
             tl::enums::DialogFilter::Default => {}
         }
     }
 
-    folders
+    for folder in &mut folders {
+        folder.include_peer_ids.sort_unstable();
+        folder.exclude_peer_ids.sort_unstable();
+    }
+    Some(folders)
 }
 
-#[allow(clippy::too_many_arguments)]
+// Keep the expected path in the message before the download completes.
+// This also lets a later render (or an offline restart) find the same file.
+pub(super) fn sender_photo_path(
+    sender: &Peer,
+    cache_dir: &std::path::Path,
+) -> Option<(i64, i32, PathBuf)> {
+    let sid = sender.id().bare_id()?;
+    let (photo_id, dc_id) = peer_photo_info(sender)?;
+    Some((
+        photo_id,
+        dc_id,
+        cache_dir.join(format!("{sid}_{photo_id}.jpg")),
+    ))
+}
+
+// Telegram sometimes supplies a group sender only in the context of a message.
+pub(super) async fn avatar_peer(
+    peer: &Peer,
+    message: &grammers_client::message::Message,
+) -> Option<tl::enums::InputPeer> {
+    if let Ok(Some(reference)) = peer.to_ref().await {
+        return Some(reference.into());
+    }
+    if !matches!(peer, Peer::User(_)) || message.sender_id()? != peer.id() {
+        return None;
+    }
+    let chat = message.peer_ref().await.ok()??;
+    Some(tl::enums::InputPeer::UserFromMessage(Box::new(
+        tl::types::InputPeerUserFromMessage {
+            peer: chat.into(),
+            msg_id: message.id(),
+            user_id: peer.id().bare_id()?,
+        },
+    )))
+}
+
 pub async fn fetch_messages_batch(
     client: &Client,
     peer_ref: PeerRef,
-    is_group: bool,
     offset_id: Option<i32>,
     limit: usize,
     read_outbox_max_id: i32,
@@ -325,11 +326,7 @@ pub async fn fetch_messages_batch(
             }
         }
 
-        let text = if msg.text().is_empty() {
-            "[Медиа / вложение]".to_string()
-        } else {
-            msg.text().to_string()
-        };
+        let text = crate::message_text::display_text(msg.text()).to_owned();
 
         let timestamp_secs = msg.date().as_second();
         let timestamp = format_unix_hhmm(timestamp_secs);
@@ -345,38 +342,45 @@ pub async fn fetch_messages_batch(
             MessageStatus::None
         };
 
-        let sender_peer = if outgoing { None } else { msg.sender() };
-        let sender_id = sender_peer.as_ref().and_then(|s| s.id().bare_id());
+        let sender_id = if outgoing {
+            None
+        } else {
+            msg.sender_id().and_then(|id| id.bare_id())
+        };
+        let sender_peer = if let Some(sid) = sender_id {
+            let mut peers = known_peers.lock().await;
+            if let Some(peer) = msg.sender() {
+                peers.insert(sid, peer.clone());
+            }
+            peers.get(&sid).cloned()
+        } else {
+            None
+        };
         let sender = if outgoing {
-            "Вы".to_string()
+            "Вы".to_owned()
         } else {
             sender_peer
                 .as_ref()
-                .and_then(|s| s.name().map(str::to_string))
-                .unwrap_or_else(|| "Собеседник".to_string())
+                .and_then(Peer::name)
+                .unwrap_or("Собеседник")
+                .to_owned()
         };
 
-        if let (Some(s_peer), Some(sid)) = (&sender_peer, sender_id) {
-            known_peers.lock().await.insert(sid, (*s_peer).clone());
-        }
-
         let mut sender_avatar_path = None;
-        if is_group && !outgoing {
-            if let (Some(s_peer), Some(sid)) = (&sender_peer, sender_id) {
-                if let Some((photo_id, dc_id)) = peer_photo_info(s_peer) {
-                    let path = cache_dir.join(format!("{sid}_{photo_id}.jpg"));
-                    if path.exists() {
-                        sender_avatar_path = Some(path);
-                    } else if queued_senders.insert(sid) {
-                        if let Ok(Some(s_ref)) = s_peer.to_ref().await {
-                            sender_avatars_to_fetch.push((sid, s_ref, photo_id, dc_id, path));
-                        }
-                    }
-                }
+        if let (Some(peer), Some(sid)) = (&sender_peer, sender_id)
+            && let Some((photo_id, dc_id, path)) = sender_photo_path(peer, cache_dir)
+        {
+            if !path.exists()
+                && queued_senders.insert(sid)
+                && let Some(reference) = avatar_peer(peer, &msg).await
+            {
+                sender_avatars_to_fetch.push((sid, reference, photo_id, dc_id, path.clone()));
             }
+            sender_avatar_path = Some(path);
         }
 
         messages.push(MessageInfo {
+            expires_at: super::expires_at(&msg),
             id: msg_id,
             sender_id,
             sender,
@@ -397,10 +401,7 @@ pub async fn fetch_messages_batch(
 
     let previews: HashMap<i32, String> = messages
         .iter()
-        .map(|m| {
-            let short: String = m.text.replace('\n', " ").chars().take(60).collect();
-            (m.id, format!("{}: {}", m.sender, short))
-        })
+        .map(|m| (m.id, crate::message_text::reply_preview(&m.sender, &m.text)))
         .collect();
 
     for m in &mut messages {
@@ -429,11 +430,7 @@ pub async fn search_chat_messages(
                 .and_then(|s| s.name().map(str::to_string))
                 .unwrap_or_else(|| "Собеседник".to_string())
         };
-        let text = if msg.text().is_empty() {
-            "[Медиа / вложение]".to_string()
-        } else {
-            msg.text().to_string()
-        };
+        let text = crate::message_text::display_text(msg.text()).to_owned();
         let d = msg.date().as_second();
         let ts = if d > 0 {
             format_unix_hhmm(d)
@@ -441,6 +438,7 @@ pub async fn search_chat_messages(
             now_hhmm()
         };
         results.push(MessageInfo {
+            expires_at: super::expires_at(&msg),
             id: msg.id(),
             sender_id: None,
             sender,
@@ -534,8 +532,7 @@ fn build_member_from_user(
                 user_id: u.id,
                 access_hash: u.access_hash.unwrap_or(0),
             });
-            let pref = PeerRef::from(&input_peer);
-            avatars_to_fetch.push((u.id, pref, ph.photo_id, ph.dc_id, path));
+            avatars_to_fetch.push((u.id, input_peer, ph.photo_id, ph.dc_id, path));
         }
     }
 
@@ -626,8 +623,18 @@ async fn fetch_group_members(
             let full_req = tl::functions::channels::GetFullChannel {
                 channel: input_channel.clone(),
             };
-            if let Ok(Ok(tl::enums::messages::ChatFull::Full(full))) =
-                timeout(Duration::from_secs(6), client.invoke(&full_req)).await
+            let part_req = tl::functions::channels::GetParticipants {
+                channel: input_channel,
+                filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent,
+                offset: 0,
+                limit: 100,
+                hash: 0,
+            };
+            let (full_result, participants_result) = tokio::join!(
+                timeout(Duration::from_secs(6), client.invoke(&full_req)),
+                timeout(Duration::from_secs(8), client.invoke(&part_req)),
+            );
+            if let Ok(Ok(tl::enums::messages::ChatFull::Full(full))) = full_result
             {
                 if let tl::enums::ChatFull::ChannelFull(cf) = full.full_chat {
                     bio = Some(cf.about).filter(|s| !s.trim().is_empty());
@@ -637,15 +644,7 @@ async fn fetch_group_members(
                 }
             }
 
-            let part_req = tl::functions::channels::GetParticipants {
-                channel: input_channel,
-                filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent,
-                offset: 0,
-                limit: 100,
-                hash: 0,
-            };
-            if let Ok(Ok(tl::enums::channels::ChannelParticipants::Participants(p))) =
-                timeout(Duration::from_secs(8), client.invoke(&part_req)).await
+            if let Ok(Ok(tl::enums::channels::ChannelParticipants::Participants(p))) = participants_result
             {
                 if total_count.is_none() {
                     total_count = Some(p.count);
@@ -713,7 +712,7 @@ pub async fn build_profile_info(
         if path.exists() {
             avatar_path = Some(path);
         } else if let Ok(Some(peer_ref)) = peer.to_ref().await {
-            avatars_to_fetch.push((peer_id, peer_ref, photo_id, dc_id, path));
+            avatars_to_fetch.push((peer_id, peer_ref.into(), photo_id, dc_id, path));
         }
     }
 
@@ -840,7 +839,11 @@ pub async fn fetch_common_chats(
     client: &Client,
     peer: &Peer,
     cache_dir: &PathBuf,
-) -> (Vec<CommonChatInfo>, Vec<(i64, PeerRef)>, Vec<AvatarFetchItem>) {
+) -> (
+    Vec<CommonChatInfo>,
+    Vec<(i64, PeerRef)>,
+    Vec<AvatarFetchItem>,
+) {
     let input_user = match peer {
         Peer::User(u) => match &u.raw {
             tl::enums::User::User(raw) => tl::enums::InputUser::User(tl::types::InputUser {
@@ -897,7 +900,7 @@ pub async fn fetch_common_chats(
             if path.exists() {
                 avatar_path = Some(path);
             } else {
-                avatars_to_fetch.push((peer_id, peer_ref, p.photo_id, p.dc_id, path));
+                avatars_to_fetch.push((peer_id, peer_ref.into(), p.photo_id, p.dc_id, path));
             }
         }
 

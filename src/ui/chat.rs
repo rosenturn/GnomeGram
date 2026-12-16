@@ -8,10 +8,6 @@ use adw::prelude::*;
 use gtk::glib;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::tg::{
-    ChatFolderInfo, CommonChatInfo, DialogInfo, MessageInfo, MessageStatus, ProfileInfo,
-    ReaderInfo, TgCommand, local_day_key, now_hhmm, now_unix_secs,
-};
 use super::chat_helpers::{
     build_day_divider, build_unread_divider, confirm_and_open_link, format_day_label_ru,
     linkify_markup, scroll_to_bottom, scroll_to_widget, show_forward_dialog, show_readers_dialog,
@@ -20,15 +16,19 @@ use super::chat_helpers::{
 use super::profile_dialog::{ProfileDialogHandle, build_profile_view};
 use super::settings_dialog::{AppSettings, FolderLayout};
 use super::{TextureCache, load_texture_cached};
+use crate::tg::{
+    ChatFolderInfo, CommonChatInfo, DialogInfo, MessageInfo, MessageStatus, ProfileInfo,
+    ReaderInfo, TgCommand, local_day_key, now_hhmm, now_unix_secs,
+};
 
 const MAX_BUBBLE_CHARS: i32 = 52;
 const MAX_BUBBLE_WIDTH_PX: i32 = 460;
 const MAX_SIDEBAR_PROFILE_WIDTH: i32 = 360;
 const WIDE_WINDOW_BREAKPOINT_PX: i32 = 1120;
+const MESSAGE_AVATAR_SIZE: i32 = 36;
 const AVATAR_GROUP_GAP_SECS: i64 = 180;
 
 struct MsgWidgetEntry {
-    row_widget: gtk::Widget,
     check_btn: gtk::CheckButton,
     sending_icon: Option<gtk::Image>,
     failed_icon: Option<gtk::Image>,
@@ -148,7 +148,7 @@ fn build_dialog_row_widget(
         .orientation(gtk::Orientation::Vertical)
         .spacing(3)
         .valign(gtk::Align::Center)
-        .halign(gtk::Align::Start)
+        .halign(gtk::Align::Fill)
         .hexpand(true)
         .build();
 
@@ -192,7 +192,6 @@ fn build_dialog_row_widget(
         .build();
 
     text_col.append(&top_line);
-    text_col.append(&preview_lbl);
 
     let badge = gtk::Label::builder()
         .label(&d.unread_count.to_string())
@@ -212,7 +211,10 @@ fn build_dialog_row_widget(
         .build();
     hbox.append(&avatar);
     hbox.append(&text_col);
-    hbox.append(&badge);
+    let bottom_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    bottom_line.append(&preview_lbl);
+    bottom_line.append(&badge);
+    text_col.append(&bottom_line);
 
     let row = gtk::ListBoxRow::builder()
         .activatable(true)
@@ -223,44 +225,82 @@ fn build_dialog_row_widget(
     (row, avatar, badge, preview_lbl)
 }
 
-fn compute_group_avatar_flags(messages: &[MessageInfo]) -> Vec<bool> {
-    let n = messages.len();
-    let mut flags = vec![false; n];
-
-    for i in 0..n {
-        let cur = &messages[i];
-        let is_last_in_group = if i + 1 >= n {
-            true
-        } else {
-            let next = &messages[i + 1];
-            let same_sender = if cur.outgoing && next.outgoing {
-                true
-            } else if !cur.outgoing && !next.outgoing {
-                match (cur.sender_id, next.sender_id) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => cur.sender == next.sender,
-                }
-            } else {
-                false
-            };
-
-            let close_in_time = if cur.timestamp_secs > 0 && next.timestamp_secs > 0 {
-                (next.timestamp_secs - cur.timestamp_secs).abs() <= AVATAR_GROUP_GAP_SECS
-            } else {
-                true
-            };
-
-            !(same_sender && close_in_time)
-        };
-
-        flags[i] = is_last_in_group;
+fn continues_sender_run(cur: &MessageInfo, next: &MessageInfo) -> bool {
+    if cur.outgoing != next.outgoing {
+        return false;
     }
+    if !cur.outgoing {
+        let same_sender = match (cur.sender_id, next.sender_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => cur.sender == next.sender,
+            _ => false,
+        };
+        if !same_sender {
+            return false;
+        }
+    }
+    cur.timestamp_secs.abs_diff(next.timestamp_secs) <= AVATAR_GROUP_GAP_SECS as u64
+        && local_day_key(cur.timestamp_secs) == local_day_key(next.timestamp_secs)
+}
 
-    flags
+fn avatar_at(messages: &[MessageInfo], index: usize, unread_index: Option<usize>) -> bool {
+    unread_index == Some(index + 1)
+        || messages
+            .get(index + 1)
+            .is_none_or(|next| !continues_sender_run(&messages[index], next))
+}
+
+fn avatar_top(run_height: i32, viewport_bottom: i32) -> i32 {
+    (viewport_bottom - MESSAGE_AVATAR_SIZE).clamp(0, (run_height - MESSAGE_AVATAR_SIZE).max(0))
+}
+
+// The column belongs to the whole run. Moving only the overlay keeps the
+// message widths and the scroll adjustment unchanged while scrolling.
+fn avatar_column(
+    avatar: &impl IsA<gtk::Widget>,
+    container: &gtk::Box,
+    adjustment: &gtk::Adjustment,
+) -> gtk::Overlay {
+    let column = gtk::Overlay::builder()
+        .width_request(MESSAGE_AVATAR_SIZE)
+        .height_request(MESSAGE_AVATAR_SIZE)
+        .build();
+    column.add_overlay(avatar);
+    let parent = container.downgrade();
+    let scroll = adjustment.downgrade();
+    column.connect_get_child_position(move |column, _| {
+        let adjustment = scroll.upgrade()?;
+        let bounds = column.compute_bounds(&parent.upgrade()?)?;
+        let bottom =
+            (adjustment.value() + adjustment.page_size() - f64::from(bounds.y())).floor() as i32;
+        let y = avatar_top(column.height(), bottom);
+        Some(gtk::gdk::Rectangle::new(
+            0,
+            y,
+            MESSAGE_AVATAR_SIZE,
+            MESSAGE_AVATAR_SIZE,
+        ))
+    });
+    for signal in ["value-changed", "changed"] {
+        adjustment.connect_closure(
+            signal,
+            false,
+            glib::closure_local!(
+                #[watch]
+                column,
+                move |_: gtk::Adjustment| {
+                    column.queue_allocate();
+                }
+            ),
+        );
+    }
+    column
 }
 
 pub struct ChatView {
     pub widget: adw::NavigationSplitView,
+    pub connection_indicator: gtk::Button,
+    pub offline_history: RefCell<Option<crate::tg::History>>,
     window: adw::ApplicationWindow,
     toast_overlay: adw::ToastOverlay,
     cmd_tx: UnboundedSender<TgCommand>,
@@ -289,6 +329,7 @@ pub struct ChatView {
     right_panel_container: gtk::Box,
     right_panel_wanted: Rc<RefCell<bool>>,
     is_wide_mode: Rc<RefCell<bool>>,
+    side_request: RefCell<Option<std::sync::Arc<i64>>>,
     side_profile_handle: Rc<RefCell<Option<ProfileDialogHandle>>>,
     reply_bar: gtk::Box,
     reply_label: gtk::Label,
@@ -435,6 +476,13 @@ impl ChatView {
 
         let sidebar_header = adw::HeaderBar::new();
         sidebar_header.pack_start(&my_profile_btn);
+        let connection_indicator = gtk::Button::builder()
+            .icon_name("network-offline-symbolic")
+            .css_classes(["flat", "warning"])
+            .visible(false)
+            .build();
+        connection_indicator.connect_clicked(move |_| on_open_settings());
+        sidebar_header.pack_start(&connection_indicator);
         sidebar_header.pack_end(&chat_search_btn);
 
         let chat_search_entry = gtk::SearchEntry::builder()
@@ -566,6 +614,15 @@ impl ChatView {
             .build();
         content_header.pack_end(&side_profile_btn);
         content_header.pack_end(&msg_search_btn);
+        let compact_indicator = gtk::Button::from_icon_name("network-offline-symbolic");
+        compact_indicator.add_css_class("warning");
+        connection_indicator
+            .bind_property("tooltip-text", &compact_indicator, "tooltip-text")
+            .sync_create()
+            .build();
+        let indicator = connection_indicator.clone();
+        compact_indicator.connect_clicked(move |_| indicator.emit_clicked());
+        content_header.pack_start(&compact_indicator);
 
         let msg_search_entry = gtk::SearchEntry::builder()
             .placeholder_text("Поиск в этом чате (Enter)...")
@@ -783,8 +840,23 @@ impl ChatView {
             .max_sidebar_width(420.0)
             .build();
 
+        let indicator = connection_indicator.clone();
+        let compact = compact_indicator.clone();
+        split_view.connect_collapsed_notify(move |view| {
+            compact.set_visible(view.is_collapsed() && indicator.is_visible());
+        });
+        compact_indicator.set_visible(false);
+        let split = split_view.downgrade();
+        connection_indicator.connect_visible_notify(move |button| {
+            compact_indicator.set_visible(
+                button.is_visible() && split.upgrade().is_some_and(|view| view.is_collapsed()),
+            );
+        });
+
         let this = Rc::new(Self {
             widget: split_view,
+            connection_indicator,
+            offline_history: RefCell::new(None),
             window,
             toast_overlay,
             cmd_tx,
@@ -813,6 +885,7 @@ impl ChatView {
             right_panel_container,
             right_panel_wanted,
             is_wide_mode,
+            side_request: RefCell::new(None),
             side_profile_handle,
             reply_bar,
             reply_label,
@@ -1002,7 +1075,6 @@ impl ChatView {
                     if let Some(peer_id) = *me.active_peer_id.borrow() {
                         if wide {
                             me.right_panel_container.set_visible(true);
-                            me.rerender_current_messages();
                             let _ = me.cmd_tx.send(TgCommand::LoadProfile {
                                 peer_id: Some(peer_id),
                                 in_sidebar: true,
@@ -1016,8 +1088,8 @@ impl ChatView {
                         }
                     }
                 } else {
+                    me.clear_side_profile();
                     me.right_panel_container.set_visible(false);
-                    me.rerender_current_messages();
                 }
             });
         }
@@ -1092,6 +1164,21 @@ impl ChatView {
                             });
                     }
 
+                    if let Some(history) = me.offline_history.borrow().as_ref() {
+                        me.chat_title.set_title(&dialog.title);
+                        me.widget.set_show_content(true);
+                        let messages = history.messages(dialog.peer_id);
+                        me.set_messages(
+                            dialog.peer_id,
+                            dialog.is_group,
+                            false,
+                            messages,
+                            false,
+                            None,
+                        );
+                        return;
+                    }
+
                     let mut current_unread = dialog.unread_count;
                     if let Some((count, badge)) =
                         me.unread_badges.borrow_mut().get_mut(&dialog.peer_id)
@@ -1109,7 +1196,11 @@ impl ChatView {
                     let start_from_unread = me.settings.borrow().start_from_unread;
                     me.chat_title.set_title(&dialog.title);
                     me.widget.set_show_content(true);
-                    me.content_stack.set_visible_child_name("loading");
+                    if prev_id != Some(dialog.peer_id)
+                        || me.current_messages_cache.borrow().is_empty()
+                    {
+                        me.content_stack.set_visible_child_name("loading");
+                    }
                     let _ = me.cmd_tx.send(TgCommand::LoadMessages {
                         peer_id: dialog.peer_id,
                         force: false,
@@ -1138,6 +1229,27 @@ impl ChatView {
                 .connect_activate(move |_| me.send_current_message());
         }
 
+        let weak = Rc::downgrade(&this);
+        glib::timeout_add_seconds_local(1, move || {
+            let Some(view) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let peer = *view.active_peer_id.borrow();
+            if let Some(peer) = peer {
+                let now = now_unix_secs();
+                let ids: Vec<_> = view
+                    .current_messages_cache
+                    .borrow()
+                    .iter()
+                    .filter(|m| m.expires_at.is_some_and(|t| t <= now))
+                    .map(|m| m.id)
+                    .collect();
+                if !ids.is_empty() {
+                    view.revise_messages(Some(peer), &ids, None);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
         this
     }
 
@@ -1195,11 +1307,16 @@ impl ChatView {
         self.msg_widgets.borrow_mut().clear();
         self.msg_order.borrow_mut().clear();
 
-        let show_avatars = compute_group_avatar_flags(msgs);
+        let unread_index =
+            unread_after_id.and_then(|id| msgs.iter().position(|m| !m.outgoing && m.id > id));
         let mut unread_divider: Option<gtk::Widget> = None;
         let mut prev_day_key: Option<(i32, i32, i32)> = None;
 
-        for (msg, show_av) in msgs.iter().zip(show_avatars.iter().copied()) {
+        let is_saved = self.is_saved_messages_active();
+        let wide = self.is_wide_chat_layout();
+        let mut run = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        for (index, msg) in msgs.iter().enumerate() {
+            let show_av = avatar_at(msgs, index, unread_index);
             let cur_day = local_day_key(msg.timestamp_secs);
             if let Some(day) = cur_day {
                 if prev_day_key != Some(day) {
@@ -1210,18 +1327,34 @@ impl ChatView {
                 }
             }
 
-            if unread_divider.is_none() {
-                if let Some(after_id) = unread_after_id {
-                    if !msg.outgoing && msg.id > after_id {
-                        let divider = build_unread_divider();
-                        self.messages_box.append(&divider);
-                        unread_divider = Some(divider);
-                    }
-                }
+            if unread_index == Some(index) {
+                let divider = build_unread_divider();
+                self.messages_box.append(&divider);
+                unread_divider = Some(divider);
             }
 
-            let widget = self.build_message_widget(msg, is_group, show_av);
-            self.messages_box.append(&widget);
+            let widget = self.build_message_widget(msg, wide);
+            if !is_saved && (!msg.outgoing || wide) {
+                run.append(&widget);
+                if show_av {
+                    let photo = if msg.outgoing {
+                        self.own_message_avatar(msg).upcast::<gtk::Widget>()
+                    } else {
+                        self.sender_avatar(msg, is_group).upcast::<gtk::Widget>()
+                    };
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    row.append(&avatar_column(
+                        &photo,
+                        &self.messages_container,
+                        &self.messages_scroll.vadjustment(),
+                    ));
+                    row.append(&run);
+                    self.messages_box.append(&row);
+                    run = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                }
+            } else {
+                self.messages_box.append(&widget);
+            }
             self.msg_order.borrow_mut().push((
                 msg.id,
                 msg.outgoing,
@@ -1304,13 +1437,7 @@ impl ChatView {
                     *status
                 };
                 let list = per_msg_readers.remove(id).unwrap_or_default();
-                apply_message_status_ui(
-                    entry,
-                    effective_status,
-                    &list,
-                    None,
-                    &self.texture_cache,
-                );
+                apply_message_status_ui(entry, effective_status, &list, None, &self.texture_cache);
             }
         }
     }
@@ -1338,6 +1465,7 @@ impl ChatView {
         self.clear_reply();
 
         let pending = MessageInfo {
+            expires_at: None,
             id: local_id,
             sender_id: None,
             sender: "Вы".to_string(),
@@ -1368,8 +1496,7 @@ impl ChatView {
     }
 
     fn set_reply(&self, msg_id: i32, sender: &str, text: &str) {
-        let short: String = text.replace('\n', " ").chars().take(60).collect();
-        let preview = format!("{sender}: {short}");
+        let preview = crate::message_text::reply_preview(sender, text);
         self.reply_label.set_label(&preview);
         *self.reply_to.borrow_mut() = Some((msg_id, preview));
         self.reply_bar.set_visible(true);
@@ -1430,6 +1557,9 @@ impl ChatView {
         *self.is_wide_mode.borrow_mut() = wide;
         let show =
             wide && *self.right_panel_wanted.borrow() && self.active_peer_id.borrow().is_some();
+        if !show {
+            self.clear_side_profile();
+        }
         self.right_panel_container.set_visible(show);
         if show {
             if let Some(peer_id) = *self.active_peer_id.borrow() {
@@ -1441,8 +1571,31 @@ impl ChatView {
         }
     }
 
+    fn clear_side_profile(&self) {
+        self.side_request.take();
+        self.side_profile_handle.take();
+        while let Some(c) = self.right_panel_container.first_child() {
+            self.right_panel_container.remove(&c);
+        }
+    }
+
+    pub fn start_side_profile(&self, request: std::sync::Arc<i64>, name: &str) {
+        if !*self.is_wide_mode.borrow() || !*self.right_panel_wanted.borrow()
+            || *self.active_peer_id.borrow() != Some(*request)
+        {
+            return;
+        }
+        self.clear_side_profile();
+        self.side_request.replace(Some(request));
+        let view = super::profile_dialog::loading_view(name);
+        view.set_vexpand(true);
+        self.right_panel_container.append(&view);
+    }
+
     pub fn set_side_profile(self: &Rc<Self>, profile: &ProfileInfo) {
-        if !*self.is_wide_mode.borrow() || !*self.right_panel_wanted.borrow() {
+        if *self.active_peer_id.borrow() != Some(profile.peer_id)
+            || !*self.is_wide_mode.borrow() || !*self.right_panel_wanted.borrow()
+        {
             return;
         }
         while let Some(c) = self.right_panel_container.first_child() {
@@ -1771,6 +1924,22 @@ impl ChatView {
         });
     }
 
+    pub fn clear_session(self: &Rc<Self>) {
+        self.active_folder_id.replace(0);
+        self.set_folders(Vec::new());
+        self.offline_history.replace(None);
+        self.active_peer_id.replace(None);
+        self.current_messages_cache.borrow_mut().clear();
+        self.peer_readers_state.borrow_mut().clear();
+        self.drafts.borrow_mut().clear();
+        self.msg_entry.set_text("");
+        self.chat_title.set_title("");
+        self.input_bar.set_visible(false);
+        self.widget.set_show_content(false);
+        self.populate_messages_list(&[], false, None);
+        self.set_dialogs(Vec::new());
+    }
+
     pub fn set_my_profile(self: &Rc<Self>, profile: &ProfileInfo) {
         self.my_avatar.set_text(Some(&profile.name));
         if let Some(path) = &profile.avatar_path {
@@ -1792,8 +1961,7 @@ impl ChatView {
         self.unread_badges.borrow_mut().clear();
 
         for d in &dialogs {
-            let (row, avatar, badge, preview_lbl) =
-                build_dialog_row_widget(d, &self.texture_cache);
+            let (row, avatar, badge, preview_lbl) = build_dialog_row_widget(d, &self.texture_cache);
             self.avatars_map.borrow_mut().insert(d.peer_id, avatar);
             self.dialog_rows.borrow_mut().insert(d.peer_id, row.clone());
             self.dialog_previews
@@ -1807,6 +1975,12 @@ impl ChatView {
         *self.dialogs_state.borrow_mut() = dialogs;
         self.rebuild_folder_bars();
         self.apply_folder_filter();
+        let active = *self.active_peer_id.borrow();
+        if let Some(id) = active {
+            if let Some(row) = self.dialog_rows.borrow().get(&id) {
+                self.sidebar_list.select_row(Some(row));
+            }
+        }
     }
 
     pub fn update_avatar(
@@ -1821,6 +1995,22 @@ impl ChatView {
             if let Some(p) = self.my_profile_state.borrow_mut().as_mut() {
                 p.avatar_path = Some(path.clone());
             }
+        }
+        if let Some(d) = self
+            .dialogs_state
+            .borrow_mut()
+            .iter_mut()
+            .find(|d| d.peer_id == peer_id)
+        {
+            d.avatar_path = Some(path.clone());
+        }
+        for message in self
+            .current_messages_cache
+            .borrow_mut()
+            .iter_mut()
+            .filter(|m| m.sender_id == Some(peer_id))
+        {
+            message.sender_avatar_path = Some(path.clone());
         }
         if let Some(avatar) = self.avatars_map.borrow().get(&peer_id) {
             avatar.set_custom_image(Some(texture));
@@ -1922,7 +2112,10 @@ impl ChatView {
 
         let unread_divider = self.populate_messages_list(&messages, is_group, unread_after_id);
 
-        if let Some(last_msg) = messages.last() {
+        if let Some(last_msg) = messages
+            .last()
+            .filter(|_| self.offline_history.borrow().is_none())
+        {
             if let Some(d) = self
                 .dialogs_state
                 .borrow_mut()
@@ -1944,7 +2137,10 @@ impl ChatView {
                 Rc::clone(&self.is_loading_older),
             );
         } else {
-            scroll_to_bottom(&self.messages_scroll, Some(Rc::clone(&self.is_loading_older)));
+            scroll_to_bottom(
+                &self.messages_scroll,
+                Some(Rc::clone(&self.is_loading_older)),
+            );
         }
     }
 
@@ -2002,7 +2198,14 @@ impl ChatView {
         window_active: bool,
     ) -> bool {
         let preview = message.text.replace('\n', " ");
-        self.set_dialog_preview_text(peer_id, &preview);
+        self.set_dialog_preview_text(
+            peer_id,
+            if message.expires_at.is_some() {
+                "Временное сообщение"
+            } else {
+                &preview
+            },
+        );
 
         if *self.current_is_group.borrow() && !message.outgoing {
             if let Some(sid) = message.sender_id {
@@ -2021,7 +2224,9 @@ impl ChatView {
         let is_open = *self.active_peer_id.borrow() == Some(peer_id);
         if is_open {
             if !self.msg_widgets.borrow().contains_key(&message.id) {
-                self.current_messages_cache.borrow_mut().push(message.clone());
+                self.current_messages_cache
+                    .borrow_mut()
+                    .push(message.clone());
                 self.rerender_current_messages();
                 scroll_to_bottom(&self.messages_scroll, None);
             }
@@ -2103,14 +2308,31 @@ impl ChatView {
         self.recompute_last_read_avatars();
     }
 
-    pub fn on_messages_deleted(self: &Rc<Self>, peer_id: i64, msg_ids: &[i32]) {
-        if *self.active_peer_id.borrow() != Some(peer_id) {
-            return;
+    pub fn on_messages_deleted(self: &Rc<Self>, peer_id: i64, ids: &[i32]) {
+        self.revise_messages(Some(peer_id), ids, None);
+    }
+
+    pub fn revise_messages(self: &Rc<Self>, peer: Option<i64>, ids: &[i32], text: Option<&str>) {
+        let active = *self.active_peer_id.borrow();
+        let mut changed = false;
+        for dialog in self.dialogs_state.borrow_mut().iter_mut() {
+            if !peer.map_or(!dialog.is_channel, |id| id == dialog.peer_id) {
+                continue;
+            }
+            if Some(dialog.peer_id) == active {
+                let mut messages = self.current_messages_cache.borrow_mut();
+                crate::tg::revise(&mut messages, ids, text);
+                dialog.last_message = messages.last().map(|m| m.text.clone()).unwrap_or_default();
+                changed = true;
+            } else if peer.is_some() {
+                dialog.last_message.clear();
+            }
+            self.set_dialog_preview_text(dialog.peer_id, &dialog.last_message);
         }
-        self.current_messages_cache
-            .borrow_mut()
-            .retain(|m| !msg_ids.contains(&m.id));
-        self.rerender_current_messages();
+        if changed {
+            self.clear_reply();
+            self.rerender_current_messages();
+        }
     }
 
     pub fn on_error(&self) {
@@ -2168,12 +2390,90 @@ impl ChatView {
         top_row
     }
 
-    fn build_message_widget(
-        self: &Rc<Self>,
-        msg: &MessageInfo,
-        is_group: bool,
-        show_group_avatar: bool,
-    ) -> gtk::Widget {
+    fn sender_avatar(&self, msg: &MessageInfo, is_group: bool) -> gtk::Button {
+        // Only a private chat may supply the sender's identity from the dialog.
+        let target = msg.sender_id.or_else(|| {
+            if is_group {
+                None
+            } else {
+                *self.active_peer_id.borrow()
+            }
+        });
+        let avatar = adw::Avatar::builder()
+            .size(MESSAGE_AVATAR_SIZE)
+            .text(&msg.sender)
+            .show_initials(true)
+            .build();
+        let texture = msg
+            .sender_avatar_path
+            .as_ref()
+            .and_then(|path| load_texture_cached(&self.texture_cache, path))
+            .or_else(|| {
+                let id = target?;
+                let dialogs = self.dialogs_state.borrow();
+                let dialog = dialogs
+                    .iter()
+                    .find(|d| d.peer_id == id && (!is_group || d.is_user))?;
+                load_texture_cached(&self.texture_cache, dialog.avatar_path.as_ref()?)
+            });
+        if let Some(tex) = texture {
+            avatar.set_custom_image(Some(&tex));
+        }
+        let button = gtk::Button::builder()
+            .child(&avatar)
+            .css_classes(["flat", "circular", "sender-avatar"])
+            .valign(gtk::Align::End)
+            .tooltip_text(&msg.sender)
+            .build();
+        if let Some(id) = target {
+            self.msg_avatars_map
+                .borrow_mut()
+                .entry(id)
+                .or_default()
+                .push(avatar);
+            let tx = self.cmd_tx.clone();
+            button.connect_clicked(move |_| {
+                let _ = tx.send(TgCommand::LoadProfile {
+                    peer_id: Some(id),
+                    in_sidebar: false,
+                });
+            });
+        } else {
+            button.set_can_target(false);
+            button.set_focusable(false);
+        }
+        button
+    }
+
+    fn own_message_avatar(&self, msg: &MessageInfo) -> adw::Avatar {
+        let profile = self.my_profile_state.borrow();
+        let avatar = adw::Avatar::builder()
+            .size(MESSAGE_AVATAR_SIZE)
+            .text(
+                profile
+                    .as_ref()
+                    .map_or(msg.sender.as_str(), |p| p.name.as_str()),
+            )
+            .show_initials(true)
+            .build();
+        if let Some(profile) = profile.as_ref() {
+            if let Some(texture) = profile
+                .avatar_path
+                .as_ref()
+                .and_then(|p| load_texture_cached(&self.texture_cache, p))
+            {
+                avatar.set_custom_image(Some(&texture));
+            }
+            self.msg_avatars_map
+                .borrow_mut()
+                .entry(profile.peer_id)
+                .or_default()
+                .push(avatar.clone());
+        }
+        avatar
+    }
+
+    fn build_message_widget(self: &Rc<Self>, msg: &MessageInfo, place_left: bool) -> gtk::Widget {
         let outer = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
@@ -2272,11 +2572,7 @@ impl ChatView {
         let readers_list_state: Rc<RefCell<Vec<ReaderInfo>>> =
             Rc::new(RefCell::new(msg.readers.clone()));
 
-        let is_saved = self.is_saved_messages_active();
-
         if msg.outgoing {
-            let place_left = self.is_wide_chat_layout();
-
             let send_icon = gtk::Image::builder()
                 .icon_name("alarm-symbolic")
                 .pixel_size(16)
@@ -2336,39 +2632,10 @@ impl ChatView {
                 })
                 .build();
 
-            let show_my_avatar = place_left && !is_saved && show_group_avatar;
-
             if place_left {
                 out_col.append(&bubble_clamp);
                 out_col.append(&readers_btn);
-
                 outer.append(&check_btn);
-                if show_my_avatar {
-                    let my_av = adw::Avatar::builder()
-                        .size(32)
-                        .text(&msg.sender)
-                        .show_initials(true)
-                        .valign(gtk::Align::End)
-                        .build();
-                    if let Some(path) = self
-                        .my_profile_state
-                        .borrow()
-                        .as_ref()
-                        .and_then(|p| p.avatar_path.as_ref())
-                    {
-                        if let Some(tex) = load_texture_cached(&self.texture_cache, path) {
-                            my_av.set_custom_image(Some(&tex));
-                        }
-                    }
-                    if let Some(my_id) = self.my_profile_state.borrow().as_ref().map(|p| p.peer_id) {
-                        self.msg_avatars_map
-                            .borrow_mut()
-                            .entry(my_id)
-                            .or_default()
-                            .push(my_av.clone());
-                    }
-                    outer.append(&my_av);
-                }
                 outer.append(&out_col);
                 outer.append(&send_icon);
                 outer.append(&err_icon);
@@ -2389,61 +2656,7 @@ impl ChatView {
             readers_btn_opt = Some(readers_btn);
             readers_box_opt = Some(readers_box);
         } else {
-            let show_peer_avatar = (is_group || self.is_wide_chat_layout()) && !is_saved;
-
             outer.append(&check_btn);
-
-            if show_peer_avatar && show_group_avatar {
-                let mut av_path = msg.sender_avatar_path.clone();
-                if av_path.is_none() {
-                    if let Some(pid) = *self.active_peer_id.borrow() {
-                        av_path = self
-                            .dialogs_state
-                            .borrow()
-                            .iter()
-                            .find(|d| d.peer_id == pid)
-                            .and_then(|d| d.avatar_path.clone());
-                    }
-                }
-
-                let avatar = adw::Avatar::builder()
-                    .size(32)
-                    .text(&msg.sender)
-                    .show_initials(true)
-                    .build();
-                if let Some(path) = &av_path {
-                    if let Some(tex) = load_texture_cached(&self.texture_cache, path) {
-                        avatar.set_custom_image(Some(&tex));
-                    }
-                }
-
-                let avatar_btn = gtk::Button::builder()
-                    .child(&avatar)
-                    .css_classes(["flat", "circular"])
-                    .valign(gtk::Align::End)
-                    .tooltip_text(&msg.sender)
-                    .build();
-
-                let target_id = msg.sender_id.or(*self.active_peer_id.borrow());
-                if let Some(tid) = target_id {
-                    self.msg_avatars_map
-                        .borrow_mut()
-                        .entry(tid)
-                        .or_default()
-                        .push(avatar);
-
-                    let cmd_tx = self.cmd_tx.clone();
-                    avatar_btn.connect_clicked(move |_| {
-                        let _ = cmd_tx.send(TgCommand::LoadProfile {
-                            peer_id: Some(tid),
-                            in_sidebar: false,
-                        });
-                    });
-                }
-
-                outer.append(&avatar_btn);
-            }
-
             outer.append(&bubble_clamp);
         }
 
@@ -2451,7 +2664,6 @@ impl ChatView {
         self.msg_widgets.borrow_mut().insert(
             msg.id,
             MsgWidgetEntry {
-                row_widget: row_widget.clone(),
                 check_btn,
                 sending_icon: sending_icon_opt,
                 failed_icon: failed_icon_opt,
@@ -2610,5 +2822,154 @@ impl ChatView {
         popover.set_child(Some(&menu_box));
         popover.connect_closed(|p| p.unparent());
         popover.popup();
+    }
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::*;
+
+    fn incoming(sender: i64) -> MessageInfo {
+        MessageInfo {
+            id: 1,
+            sender_id: Some(sender),
+            sender: "Анна".into(),
+            text: String::new(),
+            timestamp: String::new(),
+            timestamp_secs: 1_700_000_000,
+            outgoing: false,
+            status: MessageStatus::None,
+            readers: Vec::new(),
+            reply_to_id: None,
+            reply_preview: None,
+            sender_avatar_path: None,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn avatar_ends_each_run_even_with_equal_names() {
+        let rows = [incoming(1), incoming(1), incoming(2), incoming(1)];
+        let flags: Vec<_> = (0..rows.len()).map(|i| avatar_at(&rows, i, None)).collect();
+        assert_eq!(flags, [false, true, true, true]);
+        assert!(avatar_at(&rows, 0, Some(1)));
+    }
+
+    #[test]
+    #[ignore = "Requires a GTK display"]
+    fn gtk_avatar_layout() {
+        adw::init().unwrap();
+        super::super::load_app_css();
+        let window = adw::ApplicationWindow::builder()
+            .default_width(900)
+            .default_height(480)
+            .build();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let view = ChatView::new(
+            window.clone(),
+            adw::ToastOverlay::new(),
+            tx,
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::default(),
+            Rc::new(RefCell::new(AppSettings::parse("", None))),
+        );
+        window.set_content(Some(&view.widget));
+        view.widget.set_show_content(true);
+        view.active_peer_id.replace(Some(7));
+        let rows: Vec<_> = (1..=24)
+            .map(|id| MessageInfo {
+                id,
+                text: format!("Тест {id}"),
+                ..incoming(7)
+            })
+            .collect();
+        view.current_messages_cache.replace(rows.clone());
+        view.populate_messages_list(&rows, false, None);
+        window.present();
+        let settle = || {
+            let context = glib::MainContext::default();
+            context.block_on(glib::timeout_future(Duration::from_millis(120)));
+        };
+        settle();
+        let adjustment = view.messages_scroll.vadjustment();
+        assert!(adjustment.upper() > adjustment.page_size() * 2.);
+        let avatar = view.msg_avatars_map.borrow()[&7][0].clone();
+        assert_eq!(view.msg_avatars_map.borrow()[&7].len(), 1);
+        for offset in [0., adjustment.page_size()] {
+            adjustment.set_value(offset);
+            settle();
+            let bounds = avatar.compute_bounds(&view.messages_scroll).unwrap();
+            assert_eq!(bounds.width() as i32, MESSAGE_AVATAR_SIZE);
+            assert!(
+                (bounds.y() + bounds.height() - adjustment.page_size() as f32).abs() < 2.,
+                "{bounds:?} vs {}",
+                adjustment.page_size()
+            );
+        }
+        assert!(avatar.custom_image().is_none());
+        let button = avatar.parent().unwrap().downcast::<gtk::Button>().unwrap();
+        button.emit_clicked();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TgCommand::LoadProfile {
+                peer_id: Some(7),
+                in_sidebar: false
+            })
+        ));
+
+        // Simulate an asynchronous photo download through the encrypted cache.
+        crate::privacy::test_key();
+        let dir = std::env::temp_dir().join(format!(
+            "gg-photo-{}-{}",
+            std::process::id(),
+            glib::monotonic_time()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("7_1.jpg");
+        let pixel = gtk::gdk::MemoryTexture::new(
+            1,
+            1,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_static(&[20, 80, 255, 255]),
+            4,
+        );
+        crate::privacy::cache_write(&path, &pixel.save_to_png_bytes()).unwrap();
+        let texture = load_texture_cached(&view.texture_cache, &path).unwrap();
+        view.update_avatar(7, &path, &texture, None);
+        assert!(avatar.custom_image().is_some());
+        view.texture_cache.borrow_mut().clear();
+        view.rerender_current_messages();
+        assert!(
+            view.msg_avatars_map.borrow()[&7][0]
+                .custom_image()
+                .is_some()
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        view.populate_messages_list(&rows, true, Some(12));
+        settle();
+        assert_eq!(view.msg_avatars_map.borrow()[&7].len(), 2);
+        window.destroy();
+    }
+
+    #[test]
+    fn long_run_stays_inside_both_viewport_and_run() {
+        assert_eq!(avatar_top(900, 300), 300 - MESSAGE_AVATAR_SIZE);
+        assert_eq!(avatar_top(900, 1000), 900 - MESSAGE_AVATAR_SIZE);
+        assert_eq!(avatar_top(900, 10), 0);
+        assert_eq!(avatar_top(60, -20), 0);
+    }
+
+    #[test]
+    fn direction_and_long_pause_break_a_run() {
+        let first = incoming(7);
+        let mut next = first.clone();
+        next.outgoing = true;
+        assert!(!continues_sender_run(&first, &next));
+        next.outgoing = false;
+        next.timestamp_secs += AVATAR_GROUP_GAP_SECS + 1;
+        assert!(!continues_sender_run(&first, &next));
     }
 }
