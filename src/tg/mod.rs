@@ -242,6 +242,13 @@ pub enum MessageStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, glib::Variant)]
+pub struct ForwardAuthor {
+    pub id: Option<i64>,
+    pub name: String,
+    pub avatar: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, glib::Variant)]
 pub struct MessageInfo {
     pub expires_at: Option<i64>,
@@ -256,6 +263,8 @@ pub struct MessageInfo {
     pub readers: Vec<ReaderInfo>,
     pub reply_to_id: Option<i32>,
     pub reply_preview: Option<String>,
+    pub album_id: Option<i64>,
+    pub forwarded: Option<ForwardAuthor>,
     pub sender_avatar_path: Option<PathBuf>,
 }
 
@@ -548,6 +557,22 @@ fn spawn_updates_loop(
                     let reply_preview =
                         cached_reply_preview(&messages_cache, peer_id, reply_to_id).await;
 
+                    let mut downloads = Vec::new();
+                    let forwarded = helpers::forward_author(
+                        &msg,
+                        &avatar_cache_dir,
+                        &known_peers,
+                        &mut downloads,
+                    )
+                    .await;
+                    if !downloads.is_empty() {
+                        spawn_avatar_downloads(
+                            client.clone(),
+                            ev_tx.clone(),
+                            Arc::clone(&in_flight_avatars),
+                            downloads,
+                        );
+                    }
                     let message = MessageInfo {
                         expires_at: expires_at(&msg),
                         id: msg.id(),
@@ -562,6 +587,8 @@ fn spawn_updates_loop(
                         reply_to_id,
                         reply_preview,
                         sender_avatar_path,
+                        album_id: msg.grouped_id(),
+                        forwarded,
                     };
 
                     if let Some((_, _, _, _, cached_msgs)) =
@@ -1784,6 +1811,8 @@ async fn network_loop(
                                 reply_to_id,
                                 reply_preview,
                                 sender_avatar_path: None,
+                                album_id: None,
+                                forwarded: None,
                             };
                             if let Some((_, _, _, _, cached_msgs)) =
                                 cache.lock().await.get_mut(&peer_id)

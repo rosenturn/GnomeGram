@@ -70,6 +70,8 @@ fn restore(
         reply_to_id,
         reply_preview: None,
         sender_avatar_path,
+        album_id: None,
+        forwarded: None,
         expires_at: None,
     }
 }
@@ -100,7 +102,22 @@ impl History {
     }
 
     pub fn messages(&self, peer: i64) -> Vec<MessageInfo> {
-        read::<Vec<Saved>>(&self.0.join(peer.to_string()))
+        let path = self.0.join(peer.to_string());
+        type Record = (Saved, Option<super::ForwardAuthor>);
+        if let Some(records) = read::<Vec<(Record, Option<i64>)>>(&path).or_else(|| {
+            read::<Vec<Record>>(&path).map(|rows| rows.into_iter().map(|row| (row, None)).collect())
+        }) {
+            return records
+                .into_iter()
+                .map(|((saved, author), album_id)| {
+                    let mut message = restore(saved);
+                    message.forwarded = author;
+                    message.album_id = album_id;
+                    message
+                })
+                .collect();
+        }
+        read::<Vec<Saved>>(&path)
             .unwrap_or_default()
             .into_iter()
             .map(restore)
@@ -111,7 +128,7 @@ impl History {
         let saved: Vec<_> = messages
             .iter()
             .filter(|m| m.expires_at.is_none())
-            .map(disk_message)
+            .map(|m| ((disk_message(m), m.forwarded.clone()), m.album_id))
             .collect();
         self.save(&peer.to_string(), saved.to_variant())
     }
@@ -256,6 +273,12 @@ mod tests {
                 reply_to_id: None,
                 reply_preview: None,
                 sender_avatar_path: None,
+                album_id: (id == 105).then_some(123),
+                forwarded: (id == 105).then(|| crate::tg::ForwardAuthor {
+                    id: Some(9),
+                    name: "Автор".into(),
+                    avatar: Some(root.join("author.jpg")),
+                }),
             })
             .collect();
         cache
@@ -272,6 +295,11 @@ mod tests {
         assert_eq!(reopened.dialogs().unwrap()[0].title, "Тест");
         let saved = reopened.messages(42);
         assert_eq!(saved.len(), LIMIT);
+        assert_eq!(saved.last().unwrap().album_id, Some(123));
+        let author = saved.last().unwrap().forwarded.as_ref().unwrap();
+        assert_eq!(author.id, Some(9));
+        assert_eq!(author.name, "Автор");
+        assert_eq!(author.avatar, Some(root.join("author.jpg")));
         assert_eq!(saved[0].id, 6);
         assert_eq!(saved.last().unwrap().text, "Строка 105\n🙂");
         assert!(History::new(&root, 11).messages(42).is_empty());

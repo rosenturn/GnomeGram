@@ -242,11 +242,32 @@ fn continues_sender_run(cur: &MessageInfo, next: &MessageInfo) -> bool {
         && local_day_key(cur.timestamp_secs) == local_day_key(next.timestamp_secs)
 }
 
+fn same_forward_batch(cur: &MessageInfo, next: &MessageInfo) -> bool {
+    if cur.forwarded.is_none() || next.forwarded.is_none() || !continues_sender_run(cur, next) {
+        return false;
+    }
+    match (cur.album_id, next.album_id) {
+        (Some(a), Some(b)) => a == b,
+        // Telegram supplies no batch ID for ordinary forwards.
+        (None, None) => cur.timestamp_secs.abs_diff(next.timestamp_secs) <= 1,
+        _ => false,
+    }
+}
+
 fn avatar_at(messages: &[MessageInfo], index: usize, unread_index: Option<usize>) -> bool {
     unread_index == Some(index + 1)
-        || messages
-            .get(index + 1)
-            .is_none_or(|next| !continues_sender_run(&messages[index], next))
+        || messages.get(index + 1).is_none_or(|next| {
+            let cur = &messages[index];
+            match (&cur.forwarded, &next.forwarded) {
+                (Some(a), Some(b)) => {
+                    !same_forward_batch(cur, next)
+                        || a.id != b.id
+                        || (a.id.is_none() && a.name != b.name)
+                }
+                (None, None) => !continues_sender_run(cur, next),
+                _ => true,
+            }
+        })
 }
 
 pub struct ChatView {
@@ -1342,10 +1363,16 @@ impl ChatView {
         let mut prev_day_key: Option<(i32, i32, i32)> = None;
 
         let is_saved = self.is_saved_messages_active();
+        let mut batch: Option<gtk::Box> = None;
         let mut run = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let mut show_sender = true;
         for (index, msg) in msgs.iter().enumerate() {
-            let show_av = avatar_at(msgs, index, unread_index);
+            let continues_batch = unread_index != Some(index + 1)
+                && msgs
+                    .get(index + 1)
+                    .is_some_and(|next| same_forward_batch(msg, next));
+            let show_av =
+                (is_saved && msg.forwarded.is_none()) || avatar_at(msgs, index, unread_index);
             let cur_day = local_day_key(msg.timestamp_secs);
             if let Some(day) = cur_day {
                 if prev_day_key != Some(day) {
@@ -1362,22 +1389,30 @@ impl ChatView {
                 unread_divider = Some(divider);
             }
 
+            if continues_batch && batch.is_none() {
+                let block = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                block.add_css_class("forward-batch");
+                self.messages_box.append(&block);
+                batch = Some(block);
+            }
+            if batch.is_some() {
+                run.set_spacing(2);
+            }
             run.append(&self.build_message_widget(msg, show_sender));
             show_sender = show_av;
             if show_av {
-                if is_saved {
-                    self.messages_box.append(&run);
+                let photo = if (is_saved || msg.outgoing) && msg.forwarded.is_none() {
+                    self.own_message_avatar(msg).upcast::<gtk::Widget>()
                 } else {
-                    let photo = if msg.outgoing {
-                        self.own_message_avatar(msg).upcast::<gtk::Widget>()
-                    } else {
-                        self.sender_avatar(msg, is_group).upcast::<gtk::Widget>()
-                    };
-                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-                    photo.set_valign(gtk::Align::Start);
-                    row.append(&photo);
-                    row.append(&run);
-                    self.messages_box.append(&row);
+                    self.sender_avatar(msg, is_group).upcast::<gtk::Widget>()
+                };
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                photo.set_valign(gtk::Align::Start);
+                row.append(&photo);
+                row.append(&run);
+                batch.as_ref().unwrap_or(&self.messages_box).append(&row);
+                if !continues_batch {
+                    batch = None;
                 }
                 run = gtk::Box::new(gtk::Orientation::Vertical, 4);
             }
@@ -1585,6 +1620,8 @@ impl ChatView {
             reply_to_id: reply_data.as_ref().map(|(id, _)| *id),
             reply_preview: reply_data.as_ref().map(|(_, p)| p.clone()),
             sender_avatar_path: None,
+            album_id: None,
+            forwarded: None,
         };
 
         self.current_messages_cache.borrow_mut().push(pending);
@@ -2472,59 +2509,15 @@ impl ChatView {
         }
     }
 
-    fn message_actions(self: &Rc<Self>, msg: &MessageInfo) -> gtk::Box {
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        bar.set_valign(gtk::Align::Center);
-        bar.add_css_class("message-actions");
-        let quick = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        quick.add_css_class("quick-actions");
-        self.widget
-            .bind_property("collapsed", &quick, "visible")
-            .invert_boolean()
-            .sync_create()
+    fn message_menu_button(self: &Rc<Self>, id: i32) -> gtk::Button {
+        let button = gtk::Button::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Действия с сообщением")
+            .css_classes(["flat", "circular", "message-actions"])
+            .valign(gtk::Align::Center)
             .build();
-        bar.append(&quick);
-        let button = |parent: &gtk::Box, icon: &str, title: &str| {
-            let btn = gtk::Button::builder()
-                .icon_name(icon)
-                .tooltip_text(title)
-                .css_classes(["flat", "circular"])
-                .build();
-            parent.append(&btn);
-            btn
-        };
-        let id = msg.id;
-        if id > 0 {
-            let reply = button(&quick, "mail-reply-sender-symbolic", "Ответить");
-            self.input_bar
-                .bind_property("visible", &reply, "visible")
-                .sync_create()
-                .build();
-            let weak = Rc::downgrade(self);
-            reply.connect_clicked(move |_| {
-                if let Some(view) = weak.upgrade() {
-                    if let Some(m) = view
-                        .current_messages_cache
-                        .borrow()
-                        .iter()
-                        .find(|m| m.id == id)
-                    {
-                        view.set_reply(id, &m.sender, &m.text);
-                    }
-                }
-            });
-        }
-        let text = msg.text.clone();
         let weak = Rc::downgrade(self);
-        button(&quick, "edit-copy-symbolic", "Копировать").connect_clicked(move |btn| {
-            btn.clipboard().set_text(&text);
-            if let Some(view) = weak.upgrade() {
-                view.toast_overlay
-                    .add_toast(adw::Toast::new("Текст скопирован"));
-            }
-        });
-        let weak = Rc::downgrade(self);
-        button(&bar, "view-more-symbolic", "Действия с сообщением").connect_clicked(move |btn| {
+        button.connect_clicked(move |btn| {
             if let Some(view) = weak.upgrade() {
                 view.open_message_menu(
                     btn.upcast_ref(),
@@ -2535,11 +2528,11 @@ impl ChatView {
             }
         });
         self.selection_bar
-            .bind_property("visible", &bar, "visible")
+            .bind_property("visible", &button, "visible")
             .invert_boolean()
             .sync_create()
             .build();
-        bar
+        button
     }
 
     fn jump_to_message(&self, id: i32) {
@@ -2568,21 +2561,27 @@ impl ChatView {
     }
 
     fn sender_avatar(&self, msg: &MessageInfo, is_group: bool) -> gtk::Button {
-        // Only a private chat may supply the sender's identity from the dialog.
-        let target = msg.sender_id.or_else(|| {
-            if is_group {
-                None
-            } else {
-                *self.active_peer_id.borrow()
-            }
-        });
+        let (target, name, path) = if let Some(author) = &msg.forwarded {
+            (author.id, &author.name, &author.avatar)
+        } else {
+            (
+                msg.sender_id.or_else(|| {
+                    if is_group {
+                        None
+                    } else {
+                        *self.active_peer_id.borrow()
+                    }
+                }),
+                &msg.sender,
+                &msg.sender_avatar_path,
+            )
+        };
         let avatar = adw::Avatar::builder()
             .size(MESSAGE_AVATAR_SIZE)
-            .text(&msg.sender)
+            .text(name)
             .show_initials(true)
             .build();
-        let texture = msg
-            .sender_avatar_path
+        let texture = path
             .as_ref()
             .and_then(|path| load_texture_cached(&self.texture_cache, path))
             .or_else(|| {
@@ -2600,7 +2599,7 @@ impl ChatView {
             .child(&avatar)
             .css_classes(["flat", "circular", "sender-avatar"])
             .valign(gtk::Align::End)
-            .tooltip_text(&msg.sender)
+            .tooltip_text(name)
             .build();
         if let Some(id) = target {
             self.msg_avatars_map
@@ -2695,7 +2694,10 @@ impl ChatView {
         outer.append(&check_btn);
         outer.append(&content);
         let sender = gtk::Label::builder()
-            .label(&msg.sender)
+            .label(msg.forwarded.as_ref().map_or_else(
+                || msg.sender.clone(),
+                |a| format!("{} ↪ {}", msg.sender, a.name),
+            ))
             .visible(show_sender)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .xalign(0.)
@@ -2709,8 +2711,7 @@ impl ChatView {
             .css_classes(["caption", "dim-label", "numeric"])
             .build();
         header.append(&time);
-        content.add_css_class("message-content");
-        header.append(&self.message_actions(msg));
+        header.append(&self.message_menu_button(msg.id));
 
         if let Some(id) = msg.reply_to_id {
             let preview = msg.reply_preview.as_deref().unwrap_or("Исходное сообщение");
@@ -3039,8 +3040,37 @@ mod avatar_tests {
             reply_to_id: None,
             reply_preview: None,
             sender_avatar_path: None,
+            album_id: None,
+            forwarded: None,
             expires_at: None,
         }
+    }
+
+    #[test]
+    fn forward_batches_keep_author_and_album_boundaries() {
+        let mut a = incoming(1);
+        a.forwarded = Some(crate::tg::ForwardAuthor {
+            id: Some(8),
+            name: "Автор".into(),
+            avatar: None,
+        });
+        let mut b = a.clone();
+        b.timestamp_secs += 1;
+        assert!(!avatar_at(&[a.clone(), b.clone()], 0, None));
+        assert!(avatar_at(&[a.clone(), b.clone()], 0, Some(1)));
+        b.forwarded.as_mut().unwrap().id = Some(9);
+        assert!(same_forward_batch(&a, &b));
+        assert!(avatar_at(&[a.clone(), b.clone()], 0, None));
+        b.timestamp_secs += 3;
+        assert!(!same_forward_batch(&a, &b));
+        a.album_id = Some(42);
+        b.album_id = Some(42);
+        assert!(same_forward_batch(&a, &b));
+        b.album_id = Some(43);
+        assert!(!same_forward_batch(&a, &b));
+        b.album_id = Some(42);
+        b.sender_id = Some(2);
+        assert!(!same_forward_batch(&a, &b));
     }
 
     #[test]
@@ -3190,6 +3220,24 @@ mod avatar_tests {
         view.populate_messages_list(&rows, true, Some(12));
         settle();
         assert_eq!(view.msg_avatars_map.borrow()[&7].len(), 2);
+        let mut forwarded = rows[..2].to_vec();
+        for msg in &mut forwarded {
+            msg.outgoing = true;
+            msg.forwarded = Some(crate::tg::ForwardAuthor {
+                id: Some(19),
+                name: "Автор".into(),
+                avatar: None,
+            });
+        }
+        view.populate_messages_list(&forwarded, false, None);
+        assert_eq!(view.msg_avatars_map.borrow()[&19].len(), 1);
+        assert!(
+            view.messages_box
+                .last_child()
+                .unwrap()
+                .has_css_class("forward-batch")
+        );
+        view.populate_messages_list(&rows, true, Some(12));
         window.set_default_size(360, 294);
         for _ in 0..10 {
             settle();

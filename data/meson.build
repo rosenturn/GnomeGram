@@ -1,6 +1,6 @@
 desktop_file = i18n.merge_file(
         input: 'org.gnome.Example.desktop.in',
-       output: 'org.gnome.Example.desktop',
+       output: 'org.example.RustGram.desktop',
          type: 'desktop',
        po_dir: '../po',
       install: true,
@@ -14,7 +14,7 @@ endif
 
 appstream_file = i18n.merge_file(
         input: 'org.gnome.Example.metainfo.xml.in',
-       output: 'org.gnome.Example.metainfo.xml',
+       output: 'org.example.RustGram.metainfo.xml',
        po_dir: '../po',
       install: true,
   install_dir: get_option('datadir') / 'metainfo'
@@ -38,7 +38,7 @@ service_conf = configuration_data()
 service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
 configure_file(
   input: 'org.gnome.Example.service.in',
-  output: 'org.gnome.Example.service',
+  output: 'org.example.RustGram.service',
   configuration: service_conf,
   install_dir: get_option('datadir') / 'dbus-1' / 'services'
 )

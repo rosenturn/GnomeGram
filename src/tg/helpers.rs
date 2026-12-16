@@ -300,6 +300,45 @@ pub(super) async fn avatar_peer(
     )))
 }
 
+pub(super) async fn forward_author(
+    msg: &grammers_client::message::Message,
+    cache: &PathBuf,
+    known: &Arc<Mutex<HashMap<i64, Peer>>>,
+    downloads: &mut Vec<AvatarFetchItem>,
+) -> Option<super::ForwardAuthor> {
+    let tl::enums::MessageFwdHeader::Header(header) = msg.forward_header()?;
+    // grammers exposes its message peer map only through role-specific getters.
+    // Resolve the original author on a copy, preserving the actual sender.
+    let mut lookup = msg.clone();
+    let tl::enums::Message::Message(raw) = &mut lookup.raw else {
+        return None;
+    };
+    raw.from_id = header.from_id;
+    let has_author = raw.from_id.is_some();
+    let peer = if has_author { lookup.sender() } else { None };
+    let id = peer.and_then(|p| p.id().bare_id());
+    let name = peer
+        .and_then(Peer::name)
+        .map(str::to_owned)
+        .or(header.from_name)
+        .or(header.post_author)
+        .unwrap_or_else(|| "Скрытый автор".into());
+    let mut avatar = None;
+    if let (Some(peer), Some(id)) = (peer, id) {
+        known.lock().await.insert(id, peer.clone());
+        if let Some((photo, dc, path)) = sender_photo_path(peer, cache) {
+            if !path.exists()
+                && !downloads.iter().any(|item| item.0 == id)
+                && let Some(reference) = avatar_peer(peer, &lookup).await
+            {
+                downloads.push((id, reference, photo, dc, path.clone()));
+            }
+            avatar = Some(path);
+        }
+    }
+    Some(super::ForwardAuthor { id, name, avatar })
+}
+
 pub async fn fetch_messages_batch(
     client: &Client,
     peer_ref: PeerRef,
@@ -380,6 +419,9 @@ pub async fn fetch_messages_batch(
         }
 
         messages.push(MessageInfo {
+            album_id: msg.grouped_id(),
+            forwarded: forward_author(&msg, cache_dir, known_peers, &mut sender_avatars_to_fetch)
+                .await,
             expires_at: super::expires_at(&msg),
             id: msg_id,
             sender_id,
@@ -451,6 +493,8 @@ pub async fn search_chat_messages(
             reply_to_id: None,
             reply_preview: None,
             sender_avatar_path: None,
+            album_id: None,
+            forwarded: None,
         });
     }
 
@@ -634,8 +678,7 @@ async fn fetch_group_members(
                 timeout(Duration::from_secs(6), client.invoke(&full_req)),
                 timeout(Duration::from_secs(8), client.invoke(&part_req)),
             );
-            if let Ok(Ok(tl::enums::messages::ChatFull::Full(full))) = full_result
-            {
+            if let Ok(Ok(tl::enums::messages::ChatFull::Full(full))) = full_result {
                 if let tl::enums::ChatFull::ChannelFull(cf) = full.full_chat {
                     bio = Some(cf.about).filter(|s| !s.trim().is_empty());
                     total_count = cf.participants_count;
@@ -644,7 +687,8 @@ async fn fetch_group_members(
                 }
             }
 
-            if let Ok(Ok(tl::enums::channels::ChannelParticipants::Participants(p))) = participants_result
+            if let Ok(Ok(tl::enums::channels::ChannelParticipants::Participants(p))) =
+                participants_result
             {
                 if total_count.is_none() {
                     total_count = Some(p.count);

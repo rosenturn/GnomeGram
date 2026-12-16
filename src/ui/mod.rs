@@ -69,19 +69,21 @@ fn load_app_css() {
             font-weight: 600;
             color: @accent_color;
         }
+        .forward-batch {
+            border-left: 2px solid @accent_color;
+            padding-left: 8px;
+            margin: 3px 0;
+        }
         .sender-name-accent {
             color: @accent_color;
             font-weight: 700;
             font-size: 0.94em;
         }
-        .message-actions button {
+        button.message-actions {
             min-width: 26px;
             min-height: 26px;
             padding: 1px;
         }
-        .quick-actions button { opacity: 0; }
-        .message-content:hover .message-actions button,
-        .message-content:focus-within .message-actions button { opacity: 1; }
         .message-highlight {
             background-color: alpha(@accent_bg_color, 0.18);
             border-radius: 8px;
