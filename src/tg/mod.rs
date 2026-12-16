@@ -91,6 +91,7 @@ pub enum TgCommand {
         show: bool,
     },
     LoadMessages {
+        target: Option<i32>,
         peer_id: i64,
         force: bool,
         unread_count: i32,
@@ -263,6 +264,7 @@ pub struct MessageInfo {
     pub readers: Vec<ReaderInfo>,
     pub reply_to_id: Option<i32>,
     pub reply_preview: Option<String>,
+    pub source: Option<(i64, i32)>,
     pub album_id: Option<i64>,
     pub forwarded: Option<ForwardAuthor>,
     pub sender_avatar_path: Option<PathBuf>,
@@ -274,6 +276,7 @@ pub struct ProfileInfo {
     pub kind: ProfileKind,
     pub name: String,
     pub status: String,
+    pub birthday: Option<String>,
     pub phone: Option<String>,
     pub username: Option<String>,
     pub extra_usernames: Vec<String>,
@@ -334,6 +337,7 @@ pub enum TgEvent {
         path: PathBuf,
     },
     MessagesLoaded {
+        target: Option<i32>,
         peer_id: i64,
         is_group: bool,
         can_send: bool,
@@ -403,6 +407,26 @@ async fn cached_reply_preview(
         &message.sender,
         &message.text,
     ))
+}
+
+fn forward_source(msg: &grammers_client::message::Message) -> Option<(i64, i32)> {
+    let tl::enums::MessageFwdHeader::Header(h) = msg.forward_header()?;
+    source_from_header(&h)
+}
+
+fn source_from_header(h: &tl::types::MessageFwdHeader) -> Option<(i64, i32)> {
+    // A saved copy can point to a group even when its author is a user.
+    if let (Some(chat), Some(id)) = (h.saved_from_peer.as_ref(), h.saved_from_msg_id)
+        && id > 0
+    {
+        return Some((tl_peer_bare_id(chat), id));
+    }
+    match (&h.from_id, h.channel_post) {
+        (Some(tl::enums::Peer::Channel(channel)), Some(id)) if id > 0 => {
+            Some((channel.channel_id, id))
+        }
+        _ => None,
+    }
 }
 
 fn tl_peer_bare_id(peer: &tl::enums::Peer) -> i64 {
@@ -587,6 +611,7 @@ fn spawn_updates_loop(
                         reply_to_id,
                         reply_preview,
                         sender_avatar_path,
+                        source: crate::tg::forward_source(&msg),
                         album_id: msg.grouped_id(),
                         forwarded,
                     };
@@ -1517,6 +1542,7 @@ async fn network_loop(
                 });
             }
             TgCommand::LoadMessages {
+                target,
                 peer_id,
                 force,
                 unread_count,
@@ -1561,9 +1587,10 @@ async fn network_loop(
                         .map(|id| cached_msgs.first().map(|m| m.id <= id).unwrap_or(false))
                         .unwrap_or(true);
 
-                    if cache_covers_unread {
+                    if target.is_none() && cache_covers_unread {
                         let _ = ev_tx
                             .send(TgEvent::MessagesLoaded {
+                                target,
                                 peer_id,
                                 is_group: cached_is_group,
                                 can_send: cached_can_send,
@@ -1606,7 +1633,7 @@ async fn network_loop(
                         fetch_messages_batch(
                             &dl_client,
                             peer_ref,
-                            None,
+                            target.map(|id| id.saturating_add(1)),
                             limit,
                             read_outbox_max_id,
                             &cache_dir,
@@ -1624,19 +1651,30 @@ async fn network_loop(
                                 }
                             }
 
-                            cache.lock().await.insert(
-                                peer_id,
-                                (
-                                    Instant::now(),
-                                    is_group,
-                                    can_send,
-                                    has_more,
-                                    messages.clone(),
-                                ),
-                            );
-
+                            if let Some(id) = target {
+                                if !messages.iter().any(|m| m.id == id) {
+                                    let _ = dl_tx
+                                        .send(TgEvent::Error(
+                                            "Исходное сообщение удалено или недоступно".into(),
+                                        ))
+                                        .await;
+                                    return;
+                                }
+                            } else {
+                                cache.lock().await.insert(
+                                    peer_id,
+                                    (
+                                        Instant::now(),
+                                        is_group,
+                                        can_send,
+                                        has_more,
+                                        messages.clone(),
+                                    ),
+                                );
+                            }
                             let _ = dl_tx
                                 .send(TgEvent::MessagesLoaded {
+                                    target,
                                     peer_id,
                                     is_group,
                                     can_send,
@@ -1713,6 +1751,7 @@ async fn network_loop(
                             if !messages.is_empty() {
                                 if let Some((_, _, _, cached_has_more, cached_msgs)) =
                                     cache.lock().await.get_mut(&peer_id)
+                                    && cached_msgs.first().is_some_and(|m| m.id == offset_id)
                                 {
                                     let min_id =
                                         cached_msgs.first().map(|m| m.id).unwrap_or(i32::MAX);
@@ -1811,6 +1850,7 @@ async fn network_loop(
                                 reply_to_id,
                                 reply_preview,
                                 sender_avatar_path: None,
+                                source: None,
                                 album_id: None,
                                 forwarded: None,
                             };
@@ -1908,5 +1948,40 @@ async fn network_loop(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    #[test]
+    fn only_jump_with_matching_chat_and_message_ids() {
+        let mut header = tl::types::MessageFwdHeader {
+            imported: false,
+            saved_out: false,
+            date: 0,
+            from_name: None,
+            from_id: Some(tl::enums::Peer::User(tl::types::PeerUser { user_id: 5 })),
+            channel_post: None,
+            post_author: None,
+            saved_from_peer: None,
+            saved_from_msg_id: None,
+            saved_from_id: None,
+            saved_from_name: None,
+            saved_date: None,
+            psa_type: None,
+        };
+        assert_eq!(source_from_header(&header), None);
+        header.saved_from_peer = Some(tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: 8 }));
+        header.saved_from_msg_id = Some(17);
+        assert_eq!(source_from_header(&header), Some((8, 17)));
+        header.saved_from_msg_id = None;
+        header.channel_post = Some(51);
+        assert_eq!(source_from_header(&header), None);
+        header.from_id = Some(tl::enums::Peer::Channel(tl::types::PeerChannel {
+            channel_id: 11,
+        }));
+        assert_eq!(source_from_header(&header), Some((11, 51)));
     }
 }

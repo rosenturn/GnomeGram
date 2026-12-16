@@ -70,6 +70,7 @@ fn restore(
         reply_to_id,
         reply_preview: None,
         sender_avatar_path,
+        source: None,
         album_id: None,
         forwarded: None,
         expires_at: None,
@@ -104,15 +105,22 @@ impl History {
     pub fn messages(&self, peer: i64) -> Vec<MessageInfo> {
         let path = self.0.join(peer.to_string());
         type Record = (Saved, Option<super::ForwardAuthor>);
-        if let Some(records) = read::<Vec<(Record, Option<i64>)>>(&path).or_else(|| {
-            read::<Vec<Record>>(&path).map(|rows| rows.into_iter().map(|row| (row, None)).collect())
+        type AlbumRecord = (Record, Option<i64>);
+        if let Some(records) = read::<Vec<(AlbumRecord, Option<(i64, i32)>)>>(&path).or_else(|| {
+            read::<Vec<AlbumRecord>>(&path)
+                .or_else(|| {
+                    read::<Vec<Record>>(&path)
+                        .map(|rows| rows.into_iter().map(|row| (row, None)).collect())
+                })
+                .map(|rows| rows.into_iter().map(|row| (row, None)).collect())
         }) {
             return records
                 .into_iter()
-                .map(|((saved, author), album_id)| {
+                .map(|(((saved, author), album_id), source)| {
                     let mut message = restore(saved);
                     message.forwarded = author;
                     message.album_id = album_id;
+                    message.source = source;
                     message
                 })
                 .collect();
@@ -128,7 +136,12 @@ impl History {
         let saved: Vec<_> = messages
             .iter()
             .filter(|m| m.expires_at.is_none())
-            .map(|m| ((disk_message(m), m.forwarded.clone()), m.album_id))
+            .map(|m| {
+                (
+                    ((disk_message(m), m.forwarded.clone()), m.album_id),
+                    m.source,
+                )
+            })
             .collect();
         self.save(&peer.to_string(), saved.to_variant())
     }
@@ -193,7 +206,10 @@ impl History {
                 return self.save("dialogs", dialogs.to_variant());
             }
             TgEvent::MessagesLoaded {
-                peer_id, messages, ..
+                peer_id,
+                messages,
+                target: None,
+                ..
             } => {
                 let start = messages.len().saturating_sub(LIMIT);
                 return self.save_messages(*peer_id, &messages[start..]);
@@ -273,6 +289,7 @@ mod tests {
                 reply_to_id: None,
                 reply_preview: None,
                 sender_avatar_path: None,
+                source: (id == 105).then_some((15, 77)),
                 album_id: (id == 105).then_some(123),
                 forwarded: (id == 105).then(|| crate::tg::ForwardAuthor {
                     id: Some(9),
@@ -283,6 +300,7 @@ mod tests {
             .collect();
         cache
             .record(&TgEvent::MessagesLoaded {
+                target: None,
                 peer_id: 42,
                 is_group: false,
                 can_send: true,
@@ -294,7 +312,20 @@ mod tests {
         let reopened = History::new(&root, 10);
         assert_eq!(reopened.dialogs().unwrap()[0].title, "Тест");
         let saved = reopened.messages(42);
+        cache
+            .record(&TgEvent::MessagesLoaded {
+                target: Some(saved[0].id),
+                peer_id: 42,
+                is_group: false,
+                can_send: true,
+                messages: vec![saved[0].clone()],
+                has_more: true,
+                unread_after_id: None,
+            })
+            .unwrap();
+        assert_eq!(reopened.messages(42).len(), LIMIT);
         assert_eq!(saved.len(), LIMIT);
+        assert_eq!(saved.last().unwrap().source, Some((15, 77)));
         assert_eq!(saved.last().unwrap().album_id, Some(123));
         let author = saved.last().unwrap().forwarded.as_ref().unwrap();
         assert_eq!(author.id, Some(9));

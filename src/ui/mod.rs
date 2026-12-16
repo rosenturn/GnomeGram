@@ -492,6 +492,7 @@ pub fn build_ui(
                     }
                 }
                 TgEvent::MessagesLoaded {
+                    target,
                     peer_id,
                     is_group,
                     can_send,
@@ -500,6 +501,7 @@ pub fn build_ui(
                     unread_after_id,
                 } => {
                     chat_view.set_messages(
+                        target,
                         peer_id,
                         is_group,
                         can_send,

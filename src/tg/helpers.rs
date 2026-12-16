@@ -313,6 +313,23 @@ pub(super) async fn forward_author(
     let tl::enums::Message::Message(raw) = &mut lookup.raw else {
         return None;
     };
+    if let Some(origin) = header
+        .saved_from_peer
+        .as_ref()
+        .filter(|p| Some(*p) != header.from_id.as_ref())
+    {
+        raw.from_id = Some(origin.clone());
+        if let Some(source) = lookup.sender() {
+            known
+                .lock()
+                .await
+                .entry(super::tl_peer_bare_id(origin))
+                .or_insert_with(|| source.clone());
+        }
+    }
+    let tl::enums::Message::Message(raw) = &mut lookup.raw else {
+        return None;
+    };
     raw.from_id = header.from_id;
     let has_author = raw.from_id.is_some();
     let peer = if has_author { lookup.sender() } else { None };
@@ -419,6 +436,7 @@ pub async fn fetch_messages_batch(
         }
 
         messages.push(MessageInfo {
+            source: crate::tg::forward_source(&msg),
             album_id: msg.grouped_id(),
             forwarded: forward_author(&msg, cache_dir, known_peers, &mut sender_avatars_to_fetch)
                 .await,
@@ -493,6 +511,7 @@ pub async fn search_chat_messages(
             reply_to_id: None,
             reply_preview: None,
             sender_avatar_path: None,
+            source: None,
             album_id: None,
             forwarded: None,
         });
@@ -539,11 +558,14 @@ pub async fn forward_messages(
 fn format_user_status(status: Option<&tl::enums::UserStatus>) -> String {
     match status {
         Some(tl::enums::UserStatus::Online(_)) => "в сети".to_string(),
-        Some(tl::enums::UserStatus::Recently(_)) => "был(а) недавно".to_string(),
-        Some(tl::enums::UserStatus::LastWeek(_)) => "был(а) на этой неделе".to_string(),
-        Some(tl::enums::UserStatus::LastMonth(_)) => "был(а) в этом месяце".to_string(),
-        Some(tl::enums::UserStatus::Offline(_)) => "не в сети".to_string(),
-        _ => "был(а) давно".to_string(),
+        Some(tl::enums::UserStatus::Offline(info)) if info.was_online > 0 => {
+            if let Ok(time) = jiff::Timestamp::from_second(i64::from(info.was_online)) {
+                let local = time.to_zoned(jiff::tz::TimeZone::system());
+                return local.strftime("был %d.%m.%Y в %H:%M").to_string();
+            }
+            "был недавно".to_string()
+        }
+        _ => "был недавно".to_string(),
     }
 }
 
@@ -761,7 +783,8 @@ pub async fn build_profile_info(
     }
 
     let kind;
-    let status;
+    let mut status;
+    let mut birthday = None;
     let mut phone = None;
     let mut username = None;
     let mut extra_usernames = Vec::new();
@@ -817,6 +840,23 @@ pub async fn build_profile_info(
                         timeout(Duration::from_secs(6), client.invoke(&req)).await
                     {
                         let tl::enums::UserFull::Full(uf) = full.full_user;
+                        if !is_self {
+                            for user in &full.users {
+                                if let tl::enums::User::User(user) = user
+                                    && user.id == uf.id
+                                {
+                                    status = format_user_status(user.status.as_ref());
+                                    break;
+                                }
+                            }
+                        }
+                        birthday = uf.birthday.map(|tl::enums::Birthday::Birthday(date)| {
+                            let mut text = format!("{:02}.{:02}", date.day, date.month);
+                            if let Some(year) = date.year {
+                                text.push_str(&format!(".{year}"));
+                            }
+                            text
+                        });
                         bio = uf.about.filter(|s| !s.trim().is_empty());
                         common_chats_count = uf.common_chats_count;
                         let tl::enums::PeerNotifySettings::Settings(ns) = uf.notify_settings;
@@ -865,6 +905,7 @@ pub async fn build_profile_info(
         kind,
         name,
         status,
+        birthday,
         phone,
         username,
         extra_usernames,

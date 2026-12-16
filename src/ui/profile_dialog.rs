@@ -465,6 +465,14 @@ pub fn build_profile_view(
 
     let info_group = adw::PreferencesGroup::new();
 
+    if let Some(birthday) = &profile.birthday {
+        let row = adw::ActionRow::builder()
+            .title(birthday)
+            .subtitle("Дата рождения")
+            .build();
+        info_group.add(&row);
+    }
+
     if let Some(phone) = &profile.phone {
         let phone_row = adw::ActionRow::builder()
             .title(phone)

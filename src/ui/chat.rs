@@ -317,6 +317,8 @@ pub struct ChatView {
     messages_box: gtk::Box,
     messages_scroll: gtk::ScrolledWindow,
     content_stack: gtk::Stack,
+    latest: gtk::Button,
+    opening_source: std::cell::Cell<bool>,
     older_spinner: adw::Spinner,
     active_peer_id: Rc<RefCell<Option<i64>>>,
     active_folder_id: Rc<RefCell<i32>>,
@@ -658,6 +660,12 @@ impl ChatView {
                 .build()
         };
         messages_container.append(&clamp(&messages_box));
+        let latest = gtk::Button::builder()
+            .label("К последним сообщениям")
+            .halign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        messages_container.append(&latest);
 
         let messages_scroll = gtk::ScrolledWindow::builder()
             .vexpand(true)
@@ -932,6 +940,8 @@ impl ChatView {
             messages_box,
             messages_scroll,
             content_stack,
+            latest,
+            opening_source: std::cell::Cell::new(false),
             older_spinner,
             active_peer_id,
             active_folder_id,
@@ -1209,6 +1219,15 @@ impl ChatView {
 
         {
             let me = Rc::clone(&this);
+            let weak = Rc::downgrade(&this);
+            this.latest.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    let current = *view.active_peer_id.borrow();
+                    if let Some(id) = current {
+                        view.load_at(id, None);
+                    }
+                }
+            });
             let split = this.widget.clone();
             this.sidebar_list
                 .connect_row_activated(move |_, _| split.set_show_content(true));
@@ -1229,12 +1248,16 @@ impl ChatView {
                     me.older_spinner.set_visible(false);
                     me.msg_search_btn.set_active(false);
                     me.input_bar.set_visible(dialog.can_send);
+                    me.chat_title.set_title(&dialog.title);
+                    if me.opening_source.get() {
+                        return;
+                    }
 
                     if let Some(history) = me.offline_history.borrow().as_ref() {
-                        me.chat_title.set_title(&dialog.title);
                         me.widget.set_show_content(true);
                         let messages = history.messages(dialog.peer_id);
                         me.set_messages(
+                            None,
                             dialog.peer_id,
                             dialog.is_group,
                             false,
@@ -1260,7 +1283,6 @@ impl ChatView {
                     }
 
                     let start_from_unread = me.settings.borrow().start_from_unread;
-                    me.chat_title.set_title(&dialog.title);
                     me.widget.set_show_content(true);
                     if prev_id != Some(dialog.peer_id)
                         || me.current_messages_cache.borrow().is_empty()
@@ -1268,6 +1290,7 @@ impl ChatView {
                         me.content_stack.set_visible_child_name("loading");
                     }
                     let _ = me.cmd_tx.send(TgCommand::LoadMessages {
+                        target: None,
                         peer_id: dialog.peer_id,
                         force: false,
                         unread_count: current_unread,
@@ -1620,6 +1643,7 @@ impl ChatView {
             reply_to_id: reply_data.as_ref().map(|(id, _)| *id),
             reply_preview: reply_data.as_ref().map(|(_, p)| p.clone()),
             sender_avatar_path: None,
+            source: None,
             album_id: None,
             forwarded: None,
         };
@@ -2093,8 +2117,12 @@ impl ChatView {
             self.chat_title.set_title(title);
         }
         self.widget.set_show_content(true);
+        if self.opening_source.get() {
+            return;
+        }
         self.content_stack.set_visible_child_name("loading");
         let _ = self.cmd_tx.send(TgCommand::LoadMessages {
+            target: None,
             peer_id,
             force: false,
             unread_count: 0,
@@ -2223,8 +2251,43 @@ impl ChatView {
         }
     }
 
+    fn load_at(self: &Rc<Self>, peer_id: i64, target: Option<i32>) {
+        if let Some(id) = target {
+            if *self.active_peer_id.borrow() == Some(peer_id)
+                && self.msg_widgets.borrow().contains_key(&id)
+            {
+                self.jump_to_message(id);
+                return;
+            }
+            if let Some(history) = self.offline_history.borrow().as_ref() {
+                let messages = history.messages(peer_id);
+                if messages.iter().any(|m| m.id == id) {
+                    let group = self
+                        .dialogs_state
+                        .borrow()
+                        .iter()
+                        .any(|d| d.peer_id == peer_id && d.is_group);
+                    self.set_messages(Some(id), peer_id, group, false, messages, false, None);
+                } else {
+                    self.toast_overlay
+                        .add_toast(adw::Toast::new("Оригинал недоступен без подключения"));
+                }
+                return;
+            }
+        }
+        let _ = self.cmd_tx.send(TgCommand::LoadMessages {
+            peer_id,
+            target,
+            force: target.is_none(),
+            unread_count: 0,
+            read_inbox_max_id: 0,
+            start_from_unread: false,
+        });
+    }
+
     pub fn set_messages(
         self: &Rc<Self>,
+        target: Option<i32>,
         peer_id: i64,
         is_group: bool,
         can_send: bool,
@@ -2232,9 +2295,16 @@ impl ChatView {
         has_more: bool,
         unread_after_id: Option<i32>,
     ) {
+        if target.is_some() && *self.active_peer_id.borrow() != Some(peer_id) {
+            self.opening_source.set(true);
+            self.open_chat_by_id(peer_id, Some("Исходный чат"));
+            self.opening_source.set(false);
+        }
         if *self.active_peer_id.borrow() != Some(peer_id) {
             return;
         }
+        self.latest
+            .set_visible(target.is_some() && self.offline_history.borrow().is_none());
         self.input_bar
             .set_visible(can_send && !*self.selection_mode.borrow());
         *self.is_loading_older.borrow_mut() = true;
@@ -2251,7 +2321,7 @@ impl ChatView {
 
         if let Some(last_msg) = messages
             .last()
-            .filter(|_| self.offline_history.borrow().is_none())
+            .filter(|_| target.is_none() && self.offline_history.borrow().is_none())
         {
             if let Some(d) = self
                 .dialogs_state
@@ -2266,7 +2336,17 @@ impl ChatView {
         self.rebuild_folder_bars();
 
         self.content_stack.set_visible_child_name("messages");
-        if let Some(divider) = unread_divider {
+        if let Some(id) = target {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                if let Some(view) = weak.upgrade()
+                    && *view.active_peer_id.borrow() == Some(peer_id)
+                {
+                    view.jump_to_message(id);
+                    *view.is_loading_older.borrow_mut() = false;
+                }
+            });
+        } else if let Some(divider) = unread_divider {
             scroll_to_widget(
                 &self.messages_scroll,
                 &self.messages_container,
@@ -2344,7 +2424,7 @@ impl ChatView {
             },
         );
 
-        let is_open = *self.active_peer_id.borrow() == Some(peer_id);
+        let is_open = *self.active_peer_id.borrow() == Some(peer_id) && !self.latest.is_visible();
         if is_open {
             if !self.msg_widgets.borrow().contains_key(&message.id) {
                 self.current_messages_cache
@@ -2711,6 +2791,20 @@ impl ChatView {
             .css_classes(["caption", "dim-label", "numeric"])
             .build();
         header.append(&time);
+        if let Some((peer, id)) = msg.source {
+            let button = gtk::Button::builder()
+                .icon_name("go-next-symbolic")
+                .tooltip_text("Перейти к исходному сообщению")
+                .css_classes(["flat", "circular", "message-actions"])
+                .build();
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.load_at(peer, Some(id));
+                }
+            });
+            header.append(&button);
+        }
         header.append(&self.message_menu_button(msg.id));
 
         if let Some(id) = msg.reply_to_id {
@@ -3040,6 +3134,7 @@ mod avatar_tests {
             reply_to_id: None,
             reply_preview: None,
             sender_avatar_path: None,
+            source: None,
             album_id: None,
             forwarded: None,
             expires_at: None,
