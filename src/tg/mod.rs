@@ -1,3 +1,4 @@
+pub mod media;
 use gtk::glib;
 mod helpers;
 mod history;
@@ -71,6 +72,13 @@ pub fn local_day_key(ts: i64) -> Option<(i32, i32, i32)> {
 
 #[derive(Debug)]
 pub enum TgCommand {
+    FetchMedia {
+        peer_id: i64,
+        id: i32,
+        attachment: media::Attachment,
+        preview: bool,
+        reply: async_channel::Sender<media::Download>,
+    },
     Logout,
     SetProxy {
         proxy_url: Option<String>,
@@ -252,6 +260,8 @@ pub struct ForwardAuthor {
 
 #[derive(Debug, Clone, glib::Variant)]
 pub struct MessageInfo {
+    pub audio: Option<media::AudioInfo>,
+    pub attachment: Option<media::Attachment>,
     pub expires_at: Option<i64>,
     pub id: i32,
     pub sender_id: Option<i64>,
@@ -293,6 +303,7 @@ pub struct ProfileInfo {
 pub enum TgEvent {
     LoggedOut,
     Edited {
+        attachment: Option<media::Attachment>,
         peer_id: i64,
         id: i32,
         text: String,
@@ -405,7 +416,7 @@ async fn cached_reply_preview(
     let message = messages.iter().find(|m| m.id == id)?;
     Some(crate::message_text::reply_preview(
         &message.sender,
-        &message.text,
+        message.preview(),
     ))
 }
 
@@ -540,7 +551,7 @@ fn spawn_updates_loop(
                             .unwrap_or_else(|| chat_title.clone())
                     };
 
-                    let text = crate::message_text::display_text(msg.text()).to_owned();
+                    let (text, attachment) = crate::tg::media::body(&msg);
 
                     let timestamp_secs = msg.date().as_second();
                     let timestamp = format_unix_hhmm(timestamp_secs);
@@ -598,6 +609,8 @@ fn spawn_updates_loop(
                         );
                     }
                     let message = MessageInfo {
+                        attachment,
+                        audio: media::audio(&msg, attachment),
                         expires_at: expires_at(&msg),
                         id: msg.id(),
                         sender_id,
@@ -638,13 +651,20 @@ fn spawn_updates_loop(
                         continue;
                     };
                     let id = msg.id();
-                    let text = crate::message_text::display_text(msg.text()).to_owned();
+                    let (text, attachment) = crate::tg::media::body(&msg);
                     if let Some((_, _, _, _, messages)) =
                         messages_cache.lock().await.get_mut(&peer_id)
                     {
-                        revise(messages, &[id], Some(&text));
+                        revise(messages, &[id], Some((&text, attachment)));
                     }
-                    let _ = ev_tx.send(TgEvent::Edited { peer_id, id, text }).await;
+                    let _ = ev_tx
+                        .send(TgEvent::Edited {
+                            peer_id,
+                            id,
+                            text,
+                            attachment,
+                        })
+                        .await;
                 }
                 Update::MessageDeleted(deletion) => {
                     let channel = deletion.channel_id();
@@ -722,7 +742,23 @@ fn expires_at(msg: &grammers_client::message::Message) -> Option<i64> {
     Some(msg.date().as_second() + i64::from(ttl))
 }
 
-pub fn revise(messages: &mut Vec<MessageInfo>, ids: &[i32], text: Option<&str>) {
+impl MessageInfo {
+    pub fn preview(&self) -> &str {
+        if self.text.is_empty()
+            && let Some((kind, _)) = self.attachment
+        {
+            kind.label()
+        } else {
+            &self.text
+        }
+    }
+}
+
+pub fn revise(
+    messages: &mut Vec<MessageInfo>,
+    ids: &[i32],
+    text: Option<(&str, Option<crate::tg::media::Attachment>)>,
+) {
     messages.retain_mut(|m| {
         if m.reply_to_id.is_some_and(|id| ids.contains(&id)) {
             m.reply_preview = None;
@@ -730,7 +766,9 @@ pub fn revise(messages: &mut Vec<MessageInfo>, ids: &[i32], text: Option<&str>) 
         if !ids.contains(&m.id) {
             return true;
         }
-        if let Some(text) = text {
+        if let Some((text, attachment)) = text {
+            m.attachment = attachment;
+            m.audio = None;
             m.text = text.to_owned();
             true
         } else {
@@ -944,8 +982,43 @@ async fn network_loop(
 
     // The UI owns each request until its dialog or sidebar closes.
     let mut profile_requests = [std::sync::Weak::<i64>::new(), std::sync::Weak::new()];
+    let slots = Arc::new(tokio::sync::Semaphore::new(3));
+    let playback_slots = Arc::new(tokio::sync::Semaphore::new(2));
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
+            TgCommand::FetchMedia {
+                peer_id,
+                id,
+                attachment,
+                preview,
+                reply,
+            } => {
+                let Some((peer, _, _)) = peers.lock().await.get(&peer_id).copied() else {
+                    continue;
+                };
+                let client = client.clone();
+                let slots = if preview {
+                    slots.clone()
+                } else {
+                    playback_slots.clone()
+                };
+                tokio::spawn(async move {
+                    let work = async {
+                        let _permit = slots.acquire().await.ok()?;
+                        let fetch = media::fetch(client, peer, id, attachment, preview, &reply);
+                        if !preview && attachment.0 == media::Kind::Video {
+                            // Streaming lives until the viewer closes. Each range has its own timeout.
+                            fetch.await
+                        } else {
+                            timeout(Duration::from_secs(90), fetch).await.ok().flatten()
+                        }
+                    };
+                    tokio::select! {
+                        _ = reply.closed() => {},
+                        data = work => if let Some(data) = data { let _ = reply.send(data).await; }
+                    }
+                });
+            }
             TgCommand::Logout => {
                 if matches!(
                     timeout(Duration::from_secs(15), client.sign_out()).await,
@@ -1188,7 +1261,15 @@ async fn network_loop(
                         .last_message
                         .as_ref()
                         .filter(|m| expires_at(m).is_none())
-                        .map(|m| m.text().replace('\n', " "))
+                        .map(|m| {
+                            if m.text().is_empty()
+                                && let Some((kind, _)) = media::classify(m)
+                            {
+                                kind.label().to_owned()
+                            } else {
+                                m.text().replace('\n', " ")
+                            }
+                        })
                         .unwrap_or_default();
                     let last_message_time = dialog
                         .last_message
@@ -1837,6 +1918,8 @@ async fn network_loop(
                         Ok(Ok(sent)) => {
                             let ts_secs = sent.date().as_second();
                             let message = MessageInfo {
+                                audio: None,
+                                attachment: None,
                                 expires_at: expires_at(&sent),
                                 id: sent.id(),
                                 sender_id: None,

@@ -382,7 +382,7 @@ pub async fn fetch_messages_batch(
             }
         }
 
-        let text = crate::message_text::display_text(msg.text()).to_owned();
+        let (text, attachment) = crate::tg::media::body(&msg);
 
         let timestamp_secs = msg.date().as_second();
         let timestamp = format_unix_hhmm(timestamp_secs);
@@ -440,6 +440,8 @@ pub async fn fetch_messages_batch(
             album_id: msg.grouped_id(),
             forwarded: forward_author(&msg, cache_dir, known_peers, &mut sender_avatars_to_fetch)
                 .await,
+            attachment,
+            audio: crate::tg::media::audio(&msg, attachment),
             expires_at: super::expires_at(&msg),
             id: msg_id,
             sender_id,
@@ -461,7 +463,12 @@ pub async fn fetch_messages_batch(
 
     let previews: HashMap<i32, String> = messages
         .iter()
-        .map(|m| (m.id, crate::message_text::reply_preview(&m.sender, &m.text)))
+        .map(|m| {
+            (
+                m.id,
+                crate::message_text::reply_preview(&m.sender, m.preview()),
+            )
+        })
         .collect();
 
     for m in &mut messages {
@@ -490,7 +497,7 @@ pub async fn search_chat_messages(
                 .and_then(|s| s.name().map(str::to_string))
                 .unwrap_or_else(|| "Собеседник".to_string())
         };
-        let text = crate::message_text::display_text(msg.text()).to_owned();
+        let (text, attachment) = crate::tg::media::body(&msg);
         let d = msg.date().as_second();
         let ts = if d > 0 {
             format_unix_hhmm(d)
@@ -498,6 +505,8 @@ pub async fn search_chat_messages(
             now_hhmm()
         };
         results.push(MessageInfo {
+            attachment,
+            audio: crate::tg::media::audio(&msg, attachment),
             expires_at: super::expires_at(&msg),
             id: msg.id(),
             sender_id: None,

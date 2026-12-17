@@ -10,6 +10,8 @@
     "finish-args": [
         "--share=network",
         "--socket=wayland",
+        "--socket=pulseaudio",
+        "--env=ALSOFT_DRIVERS=pulse",
         "--device=dri"
     ],
     "build-options": {

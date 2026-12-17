@@ -119,6 +119,7 @@ pub fn install(
         for id in pending.borrow_mut().drain() {
             app.withdraw_notification(&format!("gnomegram-chat-{id}"));
         }
+        super::media::viewer::close_all(&win);
         win.set_visible(false);
         let flag = state.clone();
         let stamp = stamp.clone();

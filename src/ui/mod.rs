@@ -2,6 +2,7 @@ mod auth;
 mod chat;
 mod chat_helpers;
 pub mod lock;
+mod media;
 mod profile_dialog;
 mod settings_dialog;
 
@@ -36,6 +37,28 @@ fn load_app_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
         "
+        .audio-player {
+            padding: 2px 8px 4px;
+            border-bottom: 1px solid alpha(@window_fg_color, 0.1);
+        }
+        .audio-player button.circular {
+            min-width: 26px;
+            min-height: 26px;
+            padding: 0;
+        }
+        .audio-player .audio-title {
+            min-height: 18px;
+            padding: 1px 4px;
+        }
+        .audio-player scale { padding: 4px 8px; }
+        .video-loading { padding: 12px 20px; border-radius: 12px; }
+        .video-play {
+            background-color: rgba(0, 0, 0, 0.65);
+            color: white;
+            border-radius: 50%;
+            padding: 12px;
+        }
+        .media-viewer { background: @window_bg_color; color: @window_fg_color; }
         button.sender-avatar {
             padding: 0;
             min-width: 0;
@@ -318,7 +341,16 @@ pub fn build_ui(
     root_stack.set_visible_child_name("connecting");
 
     toast_overlay.set_child(Some(&root_stack));
-    window.set_content(Some(&toast_overlay));
+    let pages = gtk::Stack::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .build();
+    pages.add_named(&toast_overlay, Some("chats"));
+    let layout = adw::ToolbarView::new();
+    layout.set_content(Some(&pages));
+    window.set_content(Some(&layout));
+    let player = chat_view.player.clone();
+    window.connect_hide(move |_| player.stop());
     window.present();
 
     let my_peer_id: Rc<RefCell<Option<i64>>> = Rc::new(RefCell::new(None));
@@ -360,9 +392,14 @@ pub fn build_ui(
                     }
                     app_clone.quit();
                 }
-                TgEvent::Edited { peer_id, id, text } => {
+                TgEvent::Edited {
+                    peer_id,
+                    id,
+                    text,
+                    attachment,
+                } => {
                     app_clone.withdraw_notification(&format!("gnomegram-chat-{peer_id}"));
-                    chat_view.revise_messages(Some(peer_id), &[id], Some(&text));
+                    chat_view.revise_messages(Some(peer_id), &[id], Some((&text, attachment)));
                 }
                 TgEvent::Removed { channel, ids } => {
                     for id in notifications.borrow_mut().drain() {
@@ -371,6 +408,7 @@ pub fn build_ui(
                     chat_view.revise_messages(channel, &ids, None);
                 }
                 TgEvent::NeedPhone => {
+                    media::viewer::close_all(&window);
                     chat_view.clear_session();
                     chat_view.connection_indicator.set_visible(false);
                     auth_view.set_phone_step();
@@ -537,9 +575,9 @@ pub fn build_ui(
                     let outgoing = message.outgoing;
                     let temporary = message.expires_at.is_some();
                     let notif_body = if is_group {
-                        format!("{}: {}", message.sender, message.text)
+                        format!("{}: {}", message.sender, message.preview())
                     } else {
-                        message.text.clone()
+                        message.preview().to_owned()
                     };
 
                     let is_open =

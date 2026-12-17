@@ -73,6 +73,8 @@ fn restore(
         source: None,
         album_id: None,
         forwarded: None,
+        audio: None,
+        attachment: None,
         expires_at: None,
     }
 }
@@ -106,23 +108,40 @@ impl History {
         let path = self.0.join(peer.to_string());
         type Record = (Saved, Option<super::ForwardAuthor>);
         type AlbumRecord = (Record, Option<i64>);
-        if let Some(records) = read::<Vec<(AlbumRecord, Option<(i64, i32)>)>>(&path).or_else(|| {
-            read::<Vec<AlbumRecord>>(&path)
-                .or_else(|| {
-                    read::<Vec<Record>>(&path)
-                        .map(|rows| rows.into_iter().map(|row| (row, None)).collect())
-                })
-                .map(|rows| rows.into_iter().map(|row| (row, None)).collect())
-        }) {
+        type SourceRecord = (AlbumRecord, Option<(i64, i32)>);
+        type MediaRecord = (SourceRecord, Option<super::media::Attachment>);
+        if let Some(records) = read::<Vec<(MediaRecord, Option<super::media::AudioInfo>)>>(&path)
+            .or_else(|| {
+                read::<Vec<MediaRecord>>(&path)
+                    .or_else(|| {
+                        read::<Vec<SourceRecord>>(&path)
+                            .or_else(|| {
+                                read::<Vec<AlbumRecord>>(&path)
+                                    .or_else(|| {
+                                        read::<Vec<Record>>(&path).map(|rows| {
+                                            rows.into_iter().map(|row| (row, None)).collect()
+                                        })
+                                    })
+                                    .map(|rows| rows.into_iter().map(|row| (row, None)).collect())
+                            })
+                            .map(|rows| rows.into_iter().map(|r| (r, None)).collect())
+                    })
+                    .map(|rows| rows.into_iter().map(|r| (r, None)).collect())
+            })
+        {
             return records
                 .into_iter()
-                .map(|(((saved, author), album_id), source)| {
-                    let mut message = restore(saved);
-                    message.forwarded = author;
-                    message.album_id = album_id;
-                    message.source = source;
-                    message
-                })
+                .map(
+                    |(((((saved, author), album_id), source), attachment), audio)| {
+                        let mut message = restore(saved);
+                        message.forwarded = author;
+                        message.album_id = album_id;
+                        message.source = source;
+                        message.attachment = attachment;
+                        message.audio = audio;
+                        message
+                    },
+                )
                 .collect();
         }
         read::<Vec<Saved>>(&path)
@@ -138,8 +157,14 @@ impl History {
             .filter(|m| m.expires_at.is_none())
             .map(|m| {
                 (
-                    ((disk_message(m), m.forwarded.clone()), m.album_id),
-                    m.source,
+                    (
+                        (
+                            ((disk_message(m), m.forwarded.clone()), m.album_id),
+                            m.source,
+                        ),
+                        m.attachment,
+                    ),
+                    m.audio.clone(),
                 )
             })
             .collect();
@@ -158,7 +183,12 @@ impl History {
         }
     }
 
-    fn revise(&self, peer: Option<i64>, ids: &[i32], text: Option<&str>) -> std::io::Result<()> {
+    fn revise(
+        &self,
+        peer: Option<i64>,
+        ids: &[i32],
+        text: Option<(&str, Option<crate::tg::media::Attachment>)>,
+    ) -> std::io::Result<()> {
         let mut dialogs = self.dialogs().unwrap_or_default();
         let peers = if let Some(id) = peer {
             vec![id]
@@ -179,7 +209,10 @@ impl History {
                 self.save_messages(id, &messages)?;
             }
             if let Some(dialog) = dialogs.iter_mut().find(|d| d.peer_id == id) {
-                dialog.last_message = messages.last().map(|m| m.text.clone()).unwrap_or_default();
+                dialog.last_message = messages
+                    .last()
+                    .map(|m| m.preview().to_owned())
+                    .unwrap_or_default();
             }
         }
         if !dialogs.is_empty() {
@@ -194,8 +227,13 @@ impl History {
         }
         let (peer, mut messages) = match event {
             TgEvent::FoldersLoaded(folders) => return self.save("folders", folders.to_variant()),
-            TgEvent::Edited { peer_id, id, text } => {
-                return self.revise(Some(*peer_id), &[*id], Some(text));
+            TgEvent::Edited {
+                peer_id,
+                id,
+                text,
+                attachment,
+            } => {
+                return self.revise(Some(*peer_id), &[*id], Some((text, *attachment)));
             }
             TgEvent::Removed { channel, ids } => return self.revise(*channel, ids, None),
             TgEvent::NeedPhone => {
@@ -276,6 +314,16 @@ mod tests {
         cache.record(&TgEvent::DialogsLoaded(vec![dialog])).unwrap();
         let messages = (1..=105)
             .map(|id| MessageInfo {
+                audio: (id == 104).then(|| super::super::media::AudioInfo {
+                    title: None,
+                    duration: 12,
+                    waveform: vec![1, 2, 3],
+                }),
+                attachment: match id {
+                    105 => Some((crate::tg::media::Kind::Photo, true)),
+                    104 => Some((crate::tg::media::Kind::Voice, false)),
+                    _ => None,
+                },
                 expires_at: None,
                 id,
                 sender_id: Some(42),
@@ -325,6 +373,14 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.messages(42).len(), LIMIT);
         assert_eq!(saved.len(), LIMIT);
+        assert_eq!(
+            saved[saved.len() - 2].audio.as_ref().unwrap().waveform,
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            saved.last().unwrap().attachment,
+            Some((crate::tg::media::Kind::Photo, true))
+        );
         assert_eq!(saved.last().unwrap().source, Some((15, 77)));
         assert_eq!(saved.last().unwrap().album_id, Some(123));
         let author = saved.last().unwrap().forwarded.as_ref().unwrap();
@@ -338,9 +394,11 @@ mod tests {
             .record(&TgEvent::Edited {
                 peer_id: 42,
                 id: 105,
+                attachment: None,
                 text: "Исправлено".into(),
             })
             .unwrap();
+        assert_eq!(reopened.messages(42).last().unwrap().attachment, None);
         assert_eq!(reopened.messages(42).last().unwrap().text, "Исправлено");
         let mut temporary = saved[0].clone();
         temporary.id = 200;

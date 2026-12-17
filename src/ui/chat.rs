@@ -272,6 +272,7 @@ fn avatar_at(messages: &[MessageInfo], index: usize, unread_index: Option<usize>
 
 pub struct ChatView {
     pub widget: adw::NavigationSplitView,
+    pub player: Rc<super::media::audio::Player>,
     pub connection_indicator: gtk::Button,
     pub offline_history: RefCell<Option<crate::tg::History>>,
     window: adw::ApplicationWindow,
@@ -555,6 +556,8 @@ impl ChatView {
             .hexpand(true)
             .vexpand(true)
             .build();
+        let player = super::media::audio::Player::new();
+        chats_column.append(&player.bar);
         chats_column.append(&sidebar_scroll);
 
         let sidebar_body = gtk::Box::builder()
@@ -895,6 +898,7 @@ impl ChatView {
 
         let this = Rc::new(Self {
             widget: split_view,
+            player,
             connection_indicator,
             offline_history: RefCell::new(None),
             window,
@@ -962,6 +966,17 @@ impl ChatView {
             current_messages_cache,
             current_is_group,
             current_unread_after_id,
+        });
+
+        let weak = Rc::downgrade(&this);
+        this.player.source.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade()
+                && let Some((peer, id)) = view.player.current()
+            {
+                super::media::viewer::close_all(&view.window);
+                view.widget.set_show_content(true);
+                view.load_at(peer, Some(id));
+            }
         });
 
         let find = gtk::gio::SimpleAction::new("find", None);
@@ -1630,6 +1645,8 @@ impl ChatView {
         self.clear_reply();
 
         let pending = MessageInfo {
+            audio: None,
+            attachment: None,
             expires_at: None,
             id: local_id,
             sender_id: None,
@@ -1831,7 +1848,7 @@ impl ChatView {
             for m in &messages {
                 let row = adw::ActionRow::builder()
                     .title(&m.sender)
-                    .subtitle(&m.text.replace('\n', " "))
+                    .subtitle(&m.preview().replace('\n', " "))
                     .subtitle_lines(3)
                     .use_markup(false)
                     .build();
@@ -2132,6 +2149,7 @@ impl ChatView {
     }
 
     pub fn clear_session(self: &Rc<Self>) {
+        self.player.stop();
         self.active_folder_id.replace(0);
         self.set_folders(Vec::new());
         self.offline_history.replace(None);
@@ -2414,7 +2432,7 @@ impl ChatView {
         message: MessageInfo,
         window_active: bool,
     ) -> bool {
-        let preview = message.text.replace('\n', " ");
+        let preview = message.preview().replace('\n', " ");
         self.set_dialog_preview_text(
             peer_id,
             if message.expires_at.is_some() {
@@ -2513,17 +2531,26 @@ impl ChatView {
         self.revise_messages(Some(peer_id), ids, None);
     }
 
-    pub fn revise_messages(self: &Rc<Self>, peer: Option<i64>, ids: &[i32], text: Option<&str>) {
+    pub fn revise_messages(
+        self: &Rc<Self>,
+        peer: Option<i64>,
+        ids: &[i32],
+        text: Option<(&str, Option<crate::tg::media::Attachment>)>,
+    ) {
         let active = *self.active_peer_id.borrow();
         let mut changed = false;
         for dialog in self.dialogs_state.borrow_mut().iter_mut() {
             if !peer.map_or(!dialog.is_channel, |id| id == dialog.peer_id) {
                 continue;
             }
+            self.player.remove(dialog.peer_id, ids);
             if Some(dialog.peer_id) == active {
                 let mut messages = self.current_messages_cache.borrow_mut();
                 crate::tg::revise(&mut messages, ids, text);
-                dialog.last_message = messages.last().map(|m| m.text.clone()).unwrap_or_default();
+                dialog.last_message = messages
+                    .last()
+                    .map(|m| m.preview().to_owned())
+                    .unwrap_or_default();
                 changed = true;
             } else if peer.is_some() {
                 dialog.last_message.clear();
@@ -2585,7 +2612,7 @@ impl ChatView {
             .iter()
             .find(|m| m.id == id)
         {
-            self.show_message_context_menu(parent, x, y, id, &msg.sender, &msg.text);
+            self.show_message_context_menu(parent, x, y, id, &msg.sender, msg.preview());
         }
     }
 
@@ -2829,6 +2856,26 @@ impl ChatView {
             content.append(&quote);
         }
 
+        if let (Some(peer), Some(attachment)) = (*self.active_peer_id.borrow(), msg.attachment) {
+            content.append(&super::media::widget(
+                self.cmd_tx.clone(),
+                peer,
+                msg.id,
+                attachment,
+                &self.player,
+                msg.audio.as_ref(),
+                if msg.sender == self.chat_title.title().as_str() || msg.sender.is_empty() {
+                    format!("{} · {}", self.chat_title.title(), msg.timestamp)
+                } else {
+                    format!(
+                        "{} · {} · {}",
+                        msg.sender,
+                        self.chat_title.title(),
+                        msg.timestamp
+                    )
+                },
+            ));
+        }
         let markup = linkify_markup(&msg.text);
         let text_lbl = gtk::Label::builder()
             .use_markup(true)
@@ -3137,6 +3184,8 @@ mod avatar_tests {
             source: None,
             album_id: None,
             forwarded: None,
+            audio: None,
+            attachment: None,
             expires_at: None,
         }
     }

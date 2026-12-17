@@ -2,6 +2,7 @@ mod message_text;
 mod privacy;
 mod tg;
 mod ui;
+mod video;
 
 use std::cell::RefCell;
 use std::env;
