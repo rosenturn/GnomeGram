@@ -1,3 +1,4 @@
+use crate::model::ChatId;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -7,9 +8,9 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::tg::{DialogInfo, ReaderInfo, TgCommand};
-use super::{TextureCache, load_texture_cached};
-
+use super::{TextureCache, bind_avatar};
+use crate::model::{DialogInfo, ReaderInfo};
+use crate::services::tg::TgCommand;
 
 pub fn format_day_label_ru(ts: i64) -> Option<String> {
     if ts <= 0 {
@@ -92,10 +93,10 @@ pub fn scroll_to_widget(
 }
 
 pub fn switch_draft(
-    drafts: &Rc<RefCell<HashMap<i64, String>>>,
+    drafts: &Rc<RefCell<HashMap<ChatId, String>>>,
     msg_entry: &gtk::Entry,
-    prev_peer_id: Option<i64>,
-    next_peer_id: i64,
+    prev_peer_id: Option<ChatId>,
+    next_peer_id: ChatId,
 ) {
     if prev_peer_id == Some(next_peer_id) {
         return;
@@ -228,7 +229,7 @@ pub fn confirm_and_open_link(window: &adw::ApplicationWindow, uri: &str) {
 
     let dialog = adw::AlertDialog::builder()
         .heading("Открыть внешнюю ссылку?")
-        .body(&format!(
+        .body(format!(
             "Вы переходите по внешнему адресу:\n\n{clean_uri}\n\nОткрыть в браузере по умолчанию?"
         ))
         .build();
@@ -282,9 +283,7 @@ pub fn show_readers_dialog(
                 .show_initials(true)
                 .build();
             if let Some(path) = &r.avatar_path {
-                if let Some(tex) = load_texture_cached(texture_cache, path) {
-                    av.set_custom_image(Some(&tex));
-                }
+                bind_avatar(texture_cache, path, &av);
             }
             let row = adw::ActionRow::builder()
                 .title(&r.name)
@@ -299,7 +298,7 @@ pub fn show_readers_dialog(
             row.connect_activated(move |_| {
                 dialog_clone.close();
                 let _ = cmd_tx.send(TgCommand::LoadProfile {
-                    peer_id: Some(uid),
+                    peer_id: Some(uid.chat()),
                     in_sidebar: false,
                 });
             });
@@ -324,7 +323,7 @@ pub fn show_forward_dialog(
     window: &adw::ApplicationWindow,
     texture_cache: &TextureCache,
     cmd_tx: &UnboundedSender<TgCommand>,
-    from_peer_id: i64,
+    from_peer_id: ChatId,
     targets: &[DialogInfo],
     msg_ids: Vec<i32>,
 ) {
@@ -352,9 +351,7 @@ pub fn show_forward_dialog(
         if d.is_saved_messages {
             av.set_icon_name(Some("user-bookmarks-symbolic"));
         } else if let Some(path) = &d.avatar_path {
-            if let Some(tex) = load_texture_cached(texture_cache, path) {
-                av.set_custom_image(Some(&tex));
-            }
+            bind_avatar(texture_cache, path, &av);
         }
 
         let row = adw::ActionRow::builder()

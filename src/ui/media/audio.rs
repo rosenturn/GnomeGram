@@ -1,12 +1,13 @@
 use super::{Download, Request};
-use crate::tg::media::AudioInfo;
+use crate::model::ChatId;
+use crate::model::media::AudioInfo;
 use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
 
-type Key = (i64, i32);
+type Key = (ChatId, i32);
 
 struct Row {
     key: Key,
@@ -233,7 +234,7 @@ impl Player {
         self.current.get()
     }
 
-    pub fn remove(&self, peer: i64, ids: &[i32]) {
+    pub fn remove(&self, peer: ChatId, ids: &[i32]) {
         if self
             .current()
             .is_some_and(|(p, id)| p == peer && ids.contains(&id))
@@ -548,7 +549,7 @@ fn telegram_waveform() {
 #[test]
 #[ignore = "Requires a GTK display"]
 fn shared_playback() {
-    use crate::tg::{TgCommand, media::Kind};
+    use crate::{model::media::Kind, services::tg::TgCommand};
     use adw::prelude::AdwWindowExt;
     adw::init().unwrap();
     crate::ui::load_app_css();
@@ -571,7 +572,7 @@ fn shared_playback() {
             Request {
                 tx: tx.clone(),
                 player: player.clone(),
-                peer_id: peer,
+                peer_id: crate::model::id::chat(peer),
                 id: 1,
                 attachment: (Kind::Voice, false),
             },
@@ -598,7 +599,7 @@ fn shared_playback() {
     let first = row(10);
     let wrapper = super::widget(
         tx.clone(),
-        10,
+        crate::model::id::chat(10),
         44,
         (Kind::Voice, false),
         &player,
@@ -624,7 +625,7 @@ fn shared_playback() {
     let active = pending();
     wait(80);
     assert!(old.is_closed());
-    assert_eq!(player.current(), Some((20, 1)));
+    assert_eq!(player.current(), Some((crate::model::id::chat(20), 1)));
     assert!(player.title.label().contains("Чат 20"));
     assert!(player.bar.is_visible());
     let timeline = player.bar.last_child().unwrap();
@@ -672,7 +673,7 @@ fn shared_playback() {
             .unwrap();
         wait(500);
         assert!(player.stream.is_playing());
-        assert_eq!(player.current(), Some((10, 1)));
+        assert_eq!(player.current(), Some((crate::model::id::chat(10), 1)));
         if duration == 50 {
             wait(14_500);
             assert!((0.27..0.33).contains(&player.progress()));

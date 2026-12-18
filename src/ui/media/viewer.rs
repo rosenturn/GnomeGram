@@ -1,4 +1,4 @@
-use super::{Download, Kind, Request, texture_from_bytes};
+use super::{Download, Kind, Request, decode};
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use std::{
@@ -28,8 +28,16 @@ impl Preview {
 
     fn present(self: &Rc<Self>, picture: &gtk::Picture, request: &Request) {
         self.target.set(Some(picture));
-        if let Some(texture) = self.full.get().cloned().and_then(texture_from_bytes) {
-            picture.set_paintable(Some(&texture));
+        if let Some(bytes) = self.full.get().cloned() {
+            picture.set_paintable(Some(&self.preview));
+            let target = picture.downgrade();
+            glib::spawn_future_local(async move {
+                if let Some(texture) = decode(bytes).await
+                    && let Some(picture) = target.upgrade()
+                {
+                    picture.set_paintable(Some(&texture));
+                }
+            });
             return;
         }
         picture.set_paintable(Some(&self.preview));
@@ -42,7 +50,7 @@ impl Preview {
             while let Ok(event) = rx.recv().await {
                 if let Download::Complete(bytes) = event {
                     let bytes = glib::Bytes::from_owned(bytes);
-                    if let Some(texture) = texture_from_bytes(bytes.clone()) {
+                    if let Some(texture) = decode(bytes.clone()).await {
                         let _ = photo.full.set(bytes);
                         if let Some(target) = photo.target.upgrade() {
                             target.set_paintable(Some(&texture));
@@ -289,7 +297,7 @@ pub(super) fn show(source: &impl IsA<gtk::Widget>, request: Request, photo: Opti
         bar.append(&pop);
     }
     let expand = action("view-fullscreen-symbolic", "Полный экран (F11)");
-    expand.connect_clicked(|b| fullscreen(b));
+    expand.connect_clicked(fullscreen);
     // A player can move between two toplevels while it is playing.
     let binding = std::cell::RefCell::new(None::<glib::Binding>);
     expand.connect_root_notify(move |b| {
@@ -500,7 +508,7 @@ pub(super) fn show(source: &impl IsA<gtk::Widget>, request: Request, photo: Opti
                     loading.set_visible(false);
                     progress.set_visible(false);
                     let bytes = glib::Bytes::from_owned(bytes);
-                    if let Some(texture) = texture_from_bytes(bytes) {
+                    if let Some(texture) = decode(bytes).await {
                         picture.set_paintable(Some(&texture));
                         return;
                     }
@@ -518,7 +526,7 @@ pub(super) fn show(source: &impl IsA<gtk::Widget>, request: Request, photo: Opti
 #[test]
 #[ignore = "Requires a GTK display"]
 fn viewer_round_trip() {
-    use crate::tg::TgCommand;
+    use crate::services::tg::TgCommand;
     adw::init().unwrap();
     let main = adw::ApplicationWindow::builder()
         .default_width(800)
@@ -535,7 +543,7 @@ fn viewer_round_trip() {
     let req = Request {
         player: super::audio::Player::new(),
         tx,
-        peer_id: 1,
+        peer_id: crate::model::id::chat(1),
         id: 2,
         attachment: (Kind::Photo, false),
     };
@@ -559,7 +567,7 @@ fn viewer_round_trip() {
         .try_send(Download::Complete(tex.save_to_png_bytes().to_vec()))
         .unwrap();
     let ctx = glib::MainContext::default();
-    while ctx.iteration(false) {}
+    ctx.block_on(glib::timeout_future(std::time::Duration::from_millis(120)));
     let panel = stack
         .child_by_name("viewer")
         .and_downcast::<gtk::Box>()
@@ -648,14 +656,14 @@ fn viewer_round_trip() {
     reply
         .try_send(Download::Complete(tex.save_to_png_bytes().to_vec()))
         .unwrap();
-    while ctx.iteration(false) {}
+    ctx.block_on(glib::timeout_future(std::time::Duration::from_millis(120)));
     assert!(preview.full.get().is_some());
     show(&source, req.clone(), Some(preview));
     assert!(rx.try_recv().is_err());
     close_all(&main);
     let row = super::widget(
         req.tx.clone(),
-        1,
+        crate::model::id::chat(1),
         3,
         (Kind::Video, false),
         &req.player,
@@ -674,7 +682,7 @@ fn viewer_round_trip() {
     reply
         .try_send(Download::Complete(tex.save_to_png_bytes().to_vec()))
         .unwrap();
-    while ctx.iteration(false) {}
+    ctx.block_on(glib::timeout_future(std::time::Duration::from_millis(120)));
     let frame = row.first_child().unwrap();
     assert!(frame.next_sibling().is_none());
     let launch = frame.last_child().and_downcast::<gtk::Button>().unwrap();
@@ -716,7 +724,7 @@ fn viewer_round_trip() {
     );
     let stream = controls.media_stream().unwrap();
     if let Some(path) = std::env::var_os("GNOMEGRAM_TEST_VIDEO") {
-        use crate::video::CHUNK;
+        use crate::services::video::CHUNK;
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -725,9 +733,12 @@ fn viewer_round_trip() {
         let size = bytes.len();
         let received = Arc::new(AtomicUsize::new(size.min(CHUNK)));
         let downloaded = received.clone();
-        let writer = crate::video::Writer::new(bytes.len());
+        let writer = crate::services::video::Writer::new(bytes.len());
         writer
-            .insert(0, bytes[..bytes.len().min(crate::video::CHUNK)].to_vec())
+            .insert(
+                0,
+                bytes[..bytes.len().min(crate::services::video::CHUNK)].to_vec(),
+            )
             .unwrap();
         reply.try_send(Download::Video(writer.buffer())).unwrap();
 
@@ -750,7 +761,10 @@ fn viewer_round_trip() {
         assert!(stream.timestamp() > 0);
         if size > 16 * CHUNK {
             let loaded = received.load(Ordering::Relaxed);
-            eprintln!("Playback started with {loaded} of {size} bytes");
+            gtk::glib::g_debug!(
+                "Gnomegram",
+                "Playback started with {loaded} of {size} bytes"
+            );
             assert!(loaded < size);
         }
         assert!(stream.is_seekable());

@@ -1,7 +1,8 @@
-use crate::tg::{
-    TgCommand,
-    media::{Attachment, Download, Kind},
+use crate::model::{
+    ChatId,
+    media::{Attachment, Kind},
 };
+use crate::services::tg::{TgCommand, media::Download};
 use gtk::{glib, prelude::*};
 use tokio::sync::mpsc::UnboundedSender;
 pub(super) mod audio;
@@ -13,18 +14,18 @@ use std::rc::Rc;
 struct Request {
     player: Rc<audio::Player>,
     tx: UnboundedSender<TgCommand>,
-    peer_id: i64,
+    peer_id: ChatId,
     id: i32,
     attachment: Attachment,
 }
 
 pub fn widget(
     tx: UnboundedSender<TgCommand>,
-    peer_id: i64,
+    peer_id: ChatId,
     id: i32,
     attachment: Attachment,
     player: &Rc<audio::Player>,
-    audio: Option<&crate::tg::media::AudioInfo>,
+    audio: Option<&crate::model::media::AudioInfo>,
     source: String,
 ) -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -153,7 +154,10 @@ impl Request {
                     return;
                 }
             } else {
-                let texture = data.and_then(texture_from_bytes);
+                let texture = match data {
+                    Some(bytes) => decode(bytes).await,
+                    None => None,
+                };
                 if video_preview || kind == Kind::Photo && texture.is_some() {
                     let picture = gtk::Picture::builder().can_target(false).build();
                     picture.set_paintable(texture.as_ref());
@@ -215,6 +219,13 @@ unsafe extern "C" {
         size: usize,
         stride: i32,
     ) -> *mut u8;
+}
+
+async fn decode(bytes: glib::Bytes) -> Option<gtk::gdk::Texture> {
+    gtk::gio::spawn_blocking(move || texture_from_bytes(bytes))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn texture_from_bytes(bytes: glib::Bytes) -> Option<gtk::gdk::Texture> {

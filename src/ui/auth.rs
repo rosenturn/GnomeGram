@@ -4,7 +4,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::tg::TgCommand;
+use crate::services::tg::TgCommand;
 
 #[derive(Clone, Copy, PartialEq)]
 enum AuthStep {
@@ -30,6 +30,7 @@ impl AuthView {
             .icon_name("emblem-system-symbolic")
             .tooltip_text("Настройки подключения")
             .build();
+        settings_btn.update_property(&[gtk::accessible::Property::Label("Настройки подключения")]);
         settings_btn.connect_clicked(move |_| on_open_proxy());
 
         let header = adw::HeaderBar::new();
@@ -159,6 +160,7 @@ impl AuthView {
 
     pub fn set_password_step(&self, hint: &str) {
         *self.step.borrow_mut() = AuthStep::Password;
+        self.auth_entry.set_text("");
         self.auth_entry.set_visible(false);
         self.password_entry.set_visible(true);
         self.password_entry.set_text("");
@@ -166,7 +168,7 @@ impl AuthView {
         let description = if hint.trim().is_empty() {
             "Введите пароль двухэтапной проверки Telegram".to_string()
         } else {
-            format!("Подсказка: {hint}")
+            format!("Подсказка: {}", gtk::glib::markup_escape_text(hint))
         };
         self.auth_group.set_description(Some(&description));
         self.auth_btn.set_sensitive(true);

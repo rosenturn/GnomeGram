@@ -1,5 +1,6 @@
 use super::AppSettings;
-use crate::privacy;
+use crate::model::ChatId;
+use crate::services::privacy;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::{
@@ -9,10 +10,6 @@ use std::{
 };
 
 pub fn gate(app: &adw::Application, ready: impl FnOnce() + 'static) {
-    if !privacy::protected() && privacy::unlock("").is_ok() {
-        ready();
-        return;
-    }
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Gnomegram")
@@ -51,25 +48,61 @@ pub fn gate(app: &adw::Application, ready: impl FnOnce() + 'static) {
     if password.get_visible() {
         password.grab_focus();
     }
-    let ready = RefCell::new(Some(ready));
-    let weak = window.downgrade();
-    let btn = button.clone();
-    password.connect_activate(move |_| btn.emit_clicked());
-    button.connect_clicked(move |_| {
-        if privacy::unlock(&password.text()).is_ok() {
-            password.set_text("");
-            if let Some(callback) = ready.take() {
-                callback();
+    password.update_property(&[gtk::accessible::Property::Label("Локальный пароль")]);
+    let ready = Rc::new(RefCell::new(Some(ready)));
+    password.connect_activate(glib::clone!(
+        #[weak]
+        button,
+        move |_| {
+            if button.is_sensitive() {
+                button.emit_clicked();
             }
-            if let Some(win) = weak.upgrade() {
-                win.destroy();
-            }
-        } else {
-            password.set_text("");
-            password.grab_focus();
-            page.set_description(Some("Проверьте пароль и доступ к хранилищу секретов."));
         }
-    });
+    ));
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        page,
+        #[weak]
+        password,
+        move |button| {
+            button.set_sensitive(false);
+            let secret = password.text().to_string();
+            password.set_text("");
+            password.set_sensitive(false);
+            glib::spawn_future_local(glib::clone!(
+                #[weak]
+                window,
+                #[weak]
+                button,
+                #[weak]
+                password,
+                #[weak]
+                page,
+                #[strong]
+                ready,
+                async move {
+                    if matches!(
+                        gio::spawn_blocking(move || privacy::unlock(&secret)).await,
+                        Ok(Ok(()))
+                    ) {
+                        if let Some(callback) = ready.take() {
+                            callback();
+                        }
+                        window.destroy();
+                    } else {
+                        button.set_sensitive(true);
+                        password.set_sensitive(true);
+                        password.grab_focus();
+                        page.set_description(Some(
+                            "Проверьте пароль и доступ к хранилищу секретов.",
+                        ));
+                    }
+                }
+            ));
+        }
+    ));
     window.connect_close_request(|w| {
         if let Some(app) = w.application() {
             app.quit();
@@ -83,7 +116,7 @@ pub fn install(
     app: &adw::Application,
     window: &adw::ApplicationWindow,
     settings: Rc<RefCell<AppSettings>>,
-    notifications: Rc<RefCell<std::collections::HashSet<i64>>>,
+    notifications: Rc<RefCell<std::collections::HashSet<ChatId>>>,
 ) -> Rc<Cell<bool>> {
     let locked = Rc::new(Cell::new(false));
     let last = Rc::new(Cell::new(Instant::now()));
@@ -111,11 +144,10 @@ pub fn install(
         if !privacy::protected() || state.replace(true) {
             return;
         }
-        let app = win
-            .application()
-            .unwrap()
-            .downcast::<adw::Application>()
-            .unwrap();
+        let Some(app) = win.application().and_downcast::<adw::Application>() else {
+            state.set(false);
+            return;
+        };
         for id in pending.borrow_mut().drain() {
             app.withdraw_notification(&format!("gnomegram-chat-{id}"));
         }
@@ -130,7 +162,7 @@ pub fn install(
         });
     });
     app.add_action(&action);
-    app.set_accels_for_action("app.lock", &["<Control>l"]);
+
     let on_screen = action.clone();
     app.connect_screensaver_active_notify(move |app| {
         if app.is_screensaver_active() {
@@ -140,7 +172,11 @@ pub fn install(
             on_screen.activate(None);
         }
     });
+    let weak = window.downgrade();
     glib::timeout_add_seconds_local(5, move || {
+        if weak.upgrade().is_none() {
+            return glib::ControlFlow::Break;
+        }
         if last.get().elapsed()
             >= Duration::from_secs(u64::from(settings.borrow().idle_minutes) * 60)
         {

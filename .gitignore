@@ -1,3 +1,12 @@
 target
 
 *~
+
+# Local credentials and Telegram session state
+.env
+.env.*
+*.session
+*.session-*
+session.enc
+active.sqlite*
+key.v1

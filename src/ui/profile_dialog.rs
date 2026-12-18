@@ -1,3 +1,4 @@
+use crate::model::ChatId;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -5,19 +6,20 @@ use std::rc::Rc;
 use adw::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{TextureCache, load_texture_cached};
-use crate::tg::{CommonChatInfo, ProfileInfo, ProfileKind, TgCommand};
+use super::{TextureCache, bind_avatar};
+use crate::model::{CommonChatInfo, ProfileInfo, ProfileKind};
+use crate::services::tg::TgCommand;
 
 pub struct ProfileDialogHandle {
-    pub peer_id: i64,
+    pub peer_id: ChatId,
     avatar: adw::Avatar,
     mute_state: Rc<RefCell<bool>>,
     mute_icon: Option<gtk::Image>,
     mute_label: Option<gtk::Label>,
     common_list: gtk::ListBox,
     common_stack: gtk::Stack,
-    common_avatars: Rc<RefCell<HashMap<i64, adw::Avatar>>>,
-    member_avatars: Rc<RefCell<HashMap<i64, adw::Avatar>>>,
+    common_avatars: Rc<RefCell<HashMap<ChatId, adw::Avatar>>>,
+    member_avatars: Rc<RefCell<HashMap<ChatId, adw::Avatar>>>,
     common_chats_state: Rc<RefCell<Vec<CommonChatInfo>>>,
     texture_cache: TextureCache,
 }
@@ -57,9 +59,7 @@ impl ProfileDialogHandle {
                     .show_initials(true)
                     .build();
                 if let Some(path) = &c.avatar_path {
-                    if let Some(tex) = load_texture_cached(&self.texture_cache, path) {
-                        avatar.set_custom_image(Some(&tex));
-                    }
+                    bind_avatar(&self.texture_cache, path, &avatar);
                 }
                 let row = adw::ActionRow::builder()
                     .title(&c.title)
@@ -76,7 +76,7 @@ impl ProfileDialogHandle {
         *self.common_chats_state.borrow_mut() = chats;
     }
 
-    pub fn update_avatar(&self, peer_id: i64, texture: &gtk::gdk::Texture) {
+    pub fn update_avatar(&self, peer_id: ChatId, texture: &gtk::gdk::Texture) {
         if self.peer_id == peer_id {
             self.avatar.set_custom_image(Some(texture));
         }
@@ -352,7 +352,7 @@ pub fn build_profile_view(
     profile: &ProfileInfo,
     texture_cache: &TextureCache,
     cmd_tx: UnboundedSender<TgCommand>,
-    on_open_chat: Rc<dyn Fn(i64, String)>,
+    on_open_chat: Rc<dyn Fn(ChatId, String)>,
     on_close: Option<Rc<dyn Fn()>>,
     is_sidebar: bool,
 ) -> (adw::NavigationView, ProfileDialogHandle) {
@@ -366,9 +366,7 @@ pub fn build_profile_view(
         .build();
 
     if let Some(path) = &profile.avatar_path {
-        if let Some(texture) = load_texture_cached(texture_cache, path) {
-            avatar.set_custom_image(Some(&texture));
-        }
+        bind_avatar(texture_cache, path, &avatar);
     }
 
     let name_lbl = gtk::Label::builder()
@@ -513,7 +511,11 @@ pub fn build_profile_view(
         info_group.add(&bio_row);
     }
 
-    let id_str = profile.peer_id.to_string();
+    let id_str = profile
+        .peer_id
+        .bare()
+        .map(|n| n.to_string())
+        .unwrap_or_default();
     let id_row = adw::ActionRow::builder()
         .title(&id_str)
         .subtitle("ID")
@@ -533,7 +535,7 @@ pub fn build_profile_view(
     body.append(&hero_box);
     body.append(&info_group);
 
-    let member_avatars: Rc<RefCell<HashMap<i64, adw::Avatar>>> =
+    let member_avatars: Rc<RefCell<HashMap<ChatId, adw::Avatar>>> =
         Rc::new(RefCell::new(HashMap::new()));
 
     if !profile.members.is_empty() {
@@ -551,9 +553,7 @@ pub fn build_profile_view(
                 .show_initials(true)
                 .build();
             if let Some(path) = &member.avatar_path {
-                if let Some(tex) = load_texture_cached(texture_cache, path) {
-                    av.set_custom_image(Some(&tex));
-                }
+                bind_avatar(texture_cache, path, &av);
             }
 
             let row = adw::ActionRow::builder()
@@ -581,13 +581,15 @@ pub fn build_profile_view(
                         cb();
                     }
                     let _ = cmd_tx.send(TgCommand::LoadProfile {
-                        peer_id: Some(uid),
+                        peer_id: Some(uid.chat()),
                         in_sidebar: false,
                     });
                 });
             }
 
-            member_avatars.borrow_mut().insert(member.user_id, av);
+            member_avatars
+                .borrow_mut()
+                .insert(member.user_id.chat(), av);
             members_group.add(&row);
         }
 
@@ -644,7 +646,7 @@ pub fn build_profile_view(
         .build();
 
     let common_chats_state: Rc<RefCell<Vec<CommonChatInfo>>> = Rc::new(RefCell::new(Vec::new()));
-    let common_avatars: Rc<RefCell<HashMap<i64, adw::Avatar>>> =
+    let common_avatars: Rc<RefCell<HashMap<ChatId, adw::Avatar>>> =
         Rc::new(RefCell::new(HashMap::new()));
 
     {
@@ -759,7 +761,7 @@ pub fn fill_profile_dialog(
     profile: &ProfileInfo,
     texture_cache: &TextureCache,
     cmd_tx: UnboundedSender<TgCommand>,
-    on_open_chat: Rc<dyn Fn(i64, String)>,
+    on_open_chat: Rc<dyn Fn(ChatId, String)>,
 ) -> ProfileDialogHandle {
     let close_cb: Rc<dyn Fn()> = {
         let dialog = dialog.clone();
